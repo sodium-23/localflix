@@ -1,0 +1,47 @@
+# Video Gallery
+
+A one-file video gallery for any folder. Drop `gallery.py` anywhere, run it, and browse your videos in the browser. Needs only Python 3, nothing to install.
+
+## Features
+
+- Finds videos in the folder and all its subfolders (new files show up on refresh)
+- Folder buttons at the top to filter by category, with video counts
+- Thumbnails and durations, loaded as you scroll
+- Search box and sorting (newest, oldest, name, largest)
+- Built-in player with working seek, auto-play of the next video, and Shift+Left / Shift+Right to jump between videos
+- Private by default: only your own device can open it, nothing is uploaded, nothing is logged
+
+## Usage
+
+```
+python3 gallery.py                  # use the current folder
+python3 gallery.py /path/to/videos  # use another folder
+python3 gallery.py -p 9000          # use a different port
+python3 gallery.py --lan            # also allow other devices on your network
+python3 gallery.py --open           # open the browser automatically (desktop)
+```
+
+Then open the address it prints, usually `http://localhost:8000`. Press Ctrl+C to stop.
+
+## Using it from another device
+
+**Over USB with adb** (phone to laptop, no network exposed):
+
+```
+# on the phone
+python gallery.py /path/to/videos
+
+# on the laptop
+adb forward tcp:8000 tcp:8000
+```
+
+Open `http://localhost:8000` on the laptop.
+
+**Over Wi-Fi or USB tethering:** start it with `--lan` and open the phone's address from the other device, for example `http://192.168.x.x:8000`. There is no password, so only do this on a network you trust.
+
+## Notes
+
+- Folders are grouped by their first-level subfolder. Videos in the main folder appear under "(this folder)".
+- Hidden folders and files (names starting with `.`) found inside the chosen folder are skipped.
+- Supported extensions: `.mp4 .webm .mov .mkv .m4v .ogv .ogg .avi .3gp`. Whether a video plays depends on your browser's codec support, so some `.mkv` and `.avi` files may show "No preview".
+- Only video files inside the chosen folder are served.
