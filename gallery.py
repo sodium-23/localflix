@@ -47,6 +47,11 @@ PAGE = r"""<!DOCTYPE html>
   .count { color: #888; font-size: 0.9rem; }
   input, select { background: #1e1e1e; color: #fff; border: 1px solid #333; border-radius: 8px; padding: 8px 10px; font-size: 0.9rem; }
   input { min-width: 180px; }
+  .cats { display: flex; gap: 8px; overflow-x: auto; margin-bottom: 16px; padding-bottom: 4px; }
+  .chip { background: #1e1e1e; color: #ccc; border: 1px solid #333; border-radius: 999px; padding: 6px 14px; font-size: .85rem; cursor: pointer; white-space: nowrap; }
+  .chip small { color: #888; margin-left: 6px; }
+  .chip.active { background: #fff; color: #000; border-color: #fff; }
+  .chip.active small { color: #555; }
   .continue-wrap { display: none; margin-bottom: 24px; padding-bottom: 16px; border-bottom: 1px solid #262626; }
   .continue-wrap.active { display: block; }
   .section-title { font-size: 1rem; font-weight: 600; color: #ddd; margin: 0 0 12px; }
@@ -101,6 +106,8 @@ PAGE = r"""<!DOCTYPE html>
     <span class="count" id="count">Scanning...</span>
   </div>
 
+  <div class="cats" id="cats"></div>
+
   <div class="continue-wrap" id="continueWrap">
     <h2 class="section-title">Continue watching</h2>
     <div class="continue-row" id="continueRow"></div>
@@ -129,6 +136,30 @@ const grid = $("grid"), count = $("count"), modal = $("modal"), player = $("play
 const continueWrap = $("continueWrap"), continueRow = $("continueRow");
 
 let videos = [], shown = [], idx = -1, observer = null;
+const ALL = "\u0000all";
+let cat = ALL;
+const catOf = v => { const i = v.path.indexOf("/"); return i > -1 ? v.path.slice(0, i) : "(this folder)"; };
+
+function renderCats() {
+  const counts = {};
+  videos.forEach(v => { const c = catOf(v); counts[c] = (counts[c] || 0) + 1; });
+  const names = Object.keys(counts).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+  if (cat !== ALL && !counts[cat]) cat = ALL;
+  const box = $("cats");
+  box.innerHTML = "";
+  const add = (label, key, n) => {
+    const b = document.createElement("button");
+    b.className = "chip" + (key === cat ? " active" : "");
+    b.textContent = label;
+    const sm = document.createElement("small");
+    sm.textContent = n;
+    b.appendChild(sm);
+    b.onclick = () => { cat = key; renderCats(); render(); };
+    box.appendChild(b);
+  };
+  add("All", ALL, videos.length);
+  names.forEach(n => add(n, n, counts[n]));
+}
 let rootId = "local", progress = {};
 let currentVideo = null, playerReady = false, pendingSeek = 0, lastSaveAt = 0;
 const thumbCache = new Map();
@@ -344,7 +375,7 @@ function buildCard(v, onOpen, isContinueCard) {
 
 function renderContinue(q) {
   continueRow.innerHTML = "";
-  if (q) {
+  if (q || cat !== ALL) {
     continueWrap.classList.remove("active");
     return;
   }
@@ -369,7 +400,7 @@ function renderContinue(q) {
 function render() {
   const q = $("search").value.toLowerCase();
   const s = $("sort").value;
-  shown = videos.filter(v => v.path.toLowerCase().includes(q));
+  shown = videos.filter(v => (cat === ALL || catOf(v) === cat) && v.path.toLowerCase().includes(q));
   shown.sort((a, b) =>
     s === "name" ? a.path.localeCompare(b.path, undefined, { numeric: true }) :
     s === "old" ? a.mtime - b.mtime :
@@ -557,6 +588,7 @@ Promise.all([
   } else {
     progress = loadLocal();
   }
+  renderCats();
   render();
 }).catch(() => { count.textContent = "Could not load the video list"; });
 </script>
