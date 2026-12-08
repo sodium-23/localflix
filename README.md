@@ -9,7 +9,8 @@ A one-file video gallery for any folder. Drop `gallery.py` anywhere, run it, and
 - Thumbnails and durations, loaded as you scroll
 - Search box and sorting (newest, oldest, name, largest)
 - Built-in player with working seek, auto-play of the next video, and Shift+Left / Shift+Right to jump between videos
-- Private by default: only your own device can open it, nothing is uploaded, nothing is logged
+- Resume where you stopped, "watched" marks, and a Continue watching row
+- Private by default: only your own device can open it and nothing is uploaded
 
 ## Usage
 
@@ -41,7 +42,9 @@ Open `http://localhost:8000` on the laptop.
 
 ## Notes
 
+- Watch progress is saved in a hidden file, `.gallery_progress.json`, inside the video folder (and in your browser). Delete that file to reset it. If the folder is read-only, progress is kept in the browser only.
+
 - Folders are grouped by their first-level subfolder. Videos in the main folder appear under "(this folder)".
 - Hidden folders and files (names starting with `.`) found inside the chosen folder are skipped.
 - Supported extensions: `.mp4 .webm .mov .mkv .m4v .ogv .ogg .avi .3gp`. Whether a video plays depends on your browser's codec support, so some `.mkv` and `.avi` files may show "No preview".
-- Only video files inside the chosen folder are served.
+- Only video files inside the chosen folder are served. The progress file is the only thing the script ever writes.
