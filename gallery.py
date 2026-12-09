@@ -3,26 +3,31 @@
 Video gallery that works in ANY folder.
 
 Usage:
-    python3 gallery.py                 # use the folder you are in
-    python3 gallery.py /path/to/videos # use another folder
-    python3 gallery.py -p 9000         # different port
-    python3 gallery.py --lan           # also reachable from other devices on your Wi-Fi
+    python3 gallery.py                     # use the folder you are in
+    python3 gallery.py /path/to/videos     # use another folder
+    python3 gallery.py -p 9000             # different port
+    python3 gallery.py --lan               # also reachable from other devices on your Wi-Fi
+    python3 gallery.py --password          # require a generated random password
+    python3 gallery.py --password=secret   # require a specific password (or set GALLERY_PASSWORD)
 
 Then open the address it prints (usually http://localhost:8000).
 Only needs Python 3, nothing to install.
 """
 import argparse
 import hashlib
+import hmac
 import json
 import mimetypes
 import os
 import re
+import secrets
 import socket
 import threading
 import time
 import webbrowser
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import unquote
+from urllib.parse import parse_qs, unquote
 
 EXTS = (".mp4", ".webm", ".mov", ".mkv", ".m4v", ".ogv", ".ogg", ".avi", ".3gp")
 mimetypes.add_type("video/x-matroska", ".mkv")
@@ -32,6 +37,42 @@ ROOT = os.getcwd()
 ROOT_ID = hashlib.sha1(ROOT.encode("utf-8", "replace")).hexdigest()[:12]
 PROGRESS_FILE = ".gallery_progress.json"
 PROGRESS_LOCK = threading.Lock()
+
+PASSWORD = None
+SESSION_COOKIE = "gallery_session"
+SESSION_KEY = secrets.token_bytes(32)
+LOGIN_LOCK = threading.Lock()
+WRONG_DELAY = 1.5
+
+LOGIN_PAGE = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Sign in - Videos</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, -apple-system, sans-serif; background: #121212; color: #fff; margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; }
+  .box { width: 100%; max-width: 340px; background: #1e1e1e; border: 1px solid #2e2e2e; border-radius: 12px; padding: 24px; }
+  h1 { font-size: 1.25rem; margin: 0 0 8px; }
+  p { color: #999; font-size: 0.9rem; margin: 0 0 18px; }
+  input { width: 100%; background: #121212; color: #fff; border: 1px solid #3a3a3a; border-radius: 8px; padding: 10px 12px; font-size: 1rem; margin-bottom: 12px; }
+  button { width: 100%; background: #fff; color: #000; border: none; border-radius: 8px; padding: 10px 12px; font-size: 0.95rem; font-weight: 600; cursor: pointer; }
+  button:hover { background: #e6e6e6; }
+  .err { color: #ff6b6b; font-size: 0.85rem; margin: 0 0 12px; }
+</style>
+</head>
+<body>
+  <form class="box" method="post" action="/login">
+    <h1>Videos</h1>
+    <p>Enter the password to continue.</p>
+    __ERROR__
+    <input type="password" name="password" placeholder="Password" autocomplete="current-password" required autofocus>
+    <button type="submit">Unlock</button>
+  </form>
+</body>
+</html>
+"""
 
 PAGE = r"""<!DOCTYPE html>
 <html lang="en">
@@ -219,6 +260,8 @@ function setProgress(path, data, useBeacon) {
     headers: { "Content-Type": "application/json" },
     body,
     keepalive: true
+  }).then(r => {
+    if (r.status === 401) location.href = "/login";
   }).catch(() => {});
 }
 
@@ -577,8 +620,16 @@ $("search").addEventListener("input", render);
 $("sort").addEventListener("change", render);
 
 Promise.all([
-  fetch("/api/videos").then(r => r.json()),
-  fetch("/api/progress").then(r => r.json()).catch(() => ({ root: "local", items: {}, has_file: false }))
+  fetch("/api/videos").then(r => {
+    if (r.status === 401) { location.href = "/login"; throw new Error("auth"); }
+    if (!r.ok) throw new Error("load");
+    return r.json();
+  }),
+  fetch("/api/progress").then(r => {
+    if (r.status === 401) { location.href = "/login"; throw new Error("auth"); }
+    if (!r.ok) throw new Error("load");
+    return r.json();
+  }).catch(() => ({ root: "local", items: {}, has_file: false }))
 ]).then(([list, prog]) => {
   videos = list;
   rootId = prog.root || "local";
@@ -590,7 +641,10 @@ Promise.all([
   }
   renderCats();
   render();
-}).catch(() => { count.textContent = "Could not load the video list"; });
+}).catch(e => {
+  if (e && e.message === "auth") return;
+  count.textContent = "Could not load the video list";
+});
 </script>
 </body>
 </html>
@@ -599,6 +653,33 @@ Promise.all([
 
 def is_video(path):
     return path.lower().endswith(EXTS)
+
+
+def make_password():
+    alphabet = "abcdefghjkmnpqrstuvwxyz23456789"
+    return "".join(secrets.choice(alphabet) for _ in range(8))
+
+
+def check_password(candidate):
+    if PASSWORD is None or not isinstance(candidate, str):
+        return False
+    return hmac.compare_digest(candidate.encode("utf-8"), PASSWORD.encode("utf-8"))
+
+
+def make_session_token():
+    nonce = secrets.token_urlsafe(24)
+    sig = hmac.new(SESSION_KEY, nonce.encode("ascii"), hashlib.sha256).hexdigest()
+    return f"{nonce}.{sig}"
+
+
+def verify_session_token(token):
+    if not token or "." not in token:
+        return False
+    nonce, sig = token.split(".", 1)
+    if not nonce or not sig:
+        return False
+    expected = hmac.new(SESSION_KEY, nonce.encode("utf-8"), hashlib.sha256).hexdigest()
+    return hmac.compare_digest(sig.encode("utf-8"), expected.encode("utf-8"))
 
 
 def progress_path():
@@ -658,17 +739,66 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass  # keep the terminal quiet
 
-    def send_bytes(self, data, ctype):
-        self.send_response(200)
+    def is_authed(self):
+        if PASSWORD is None:
+            return True
+        raw = self.headers.get("Cookie", "")
+        if not raw:
+            return False
+        jar = SimpleCookie()
+        try:
+            jar.load(raw)
+        except CookieError:
+            return False
+        morsel = jar.get(SESSION_COOKIE)
+        return bool(morsel and verify_session_token(morsel.value))
+
+    def send_bytes(self, data, ctype, status=200, extra_headers=None):
+        self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
         self.end_headers()
         self.wfile.write(data)
+
+    def send_redirect(self, location, status=302, extra_headers=None):
+        self.send_response(status)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+
+    def send_login(self, error="", status=200):
+        err_html = f'<div class="err">{error}</div>' if error else ""
+        html = LOGIN_PAGE.replace("__ERROR__", err_html)
+        self.send_bytes(html.encode("utf-8"), "text/html; charset=utf-8", status=status)
+
+    def send_unauth(self):
+        self.send_bytes(
+            json.dumps({"error": "Authentication required"}).encode("utf-8"),
+            "application/json",
+            status=401,
+        )
 
     def do_GET(self):
         path = unquote(self.path.split("?", 1)[0])
         try:
+            if PASSWORD is not None and path == "/login":
+                if self.is_authed():
+                    return self.send_redirect("/", status=302)
+                return self.send_login()
+
+            if not self.is_authed():
+                if path == "/":
+                    return self.send_redirect("/login", status=302)
+                return self.send_unauth()
+
             if path == "/":
                 return self.send_bytes(PAGE.encode("utf-8"), "text/html; charset=utf-8")
             if path == "/api/videos":
@@ -692,6 +822,33 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = unquote(self.path.split("?", 1)[0])
         try:
+            if PASSWORD is not None and path == "/login":
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    return self.send_error(400)
+                if length < 0 or length > 4096:
+                    return self.send_error(400)
+                body = self.rfile.read(length).decode("utf-8", "replace")
+                form = parse_qs(body, keep_blank_values=True)
+                guess = (form.get("password") or [""])[0]
+
+                with LOGIN_LOCK:
+                    ok = check_password(guess)
+                    if not ok:
+                        time.sleep(WRONG_DELAY)
+
+                if not ok:
+                    return self.send_login("Wrong password.", status=401)
+
+                token = make_session_token()
+                cookie = f"{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Strict"
+                return self.send_redirect("/", status=303, extra_headers={"Set-Cookie": cookie})
+
+            if not self.is_authed():
+                self.close_connection = True
+                return self.send_unauth()
+
             if path != "/api/progress":
                 return self.send_error(404)
             try:
@@ -769,6 +926,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Content-Length", str(length))
+        if PASSWORD is not None:
+            self.send_header("Cache-Control", "private")
         if status == 206:
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
         self.end_headers()
@@ -796,18 +955,38 @@ def lan_ip():
 
 
 def main():
-    global ROOT, ROOT_ID
+    global ROOT, ROOT_ID, PASSWORD
     ap = argparse.ArgumentParser(description="Video gallery for any folder")
     ap.add_argument("folder", nargs="?", default=".", help="folder with videos (default: current)")
     ap.add_argument("-p", "--port", type=int, default=8000)
     ap.add_argument("--lan", action="store_true", help="let other devices on your network open it")
     ap.add_argument("--open", action="store_true", help="open the browser automatically (desktop only)")
+    ap.add_argument(
+        "--password",
+        nargs="?",
+        const="",
+        default=None,
+        help="require a password (omit value to generate a random code; or set GALLERY_PASSWORD)",
+    )
     args = ap.parse_args()
 
     ROOT = os.path.realpath(args.folder)
     if not os.path.isdir(ROOT):
         raise SystemExit(f"Not a folder: {ROOT}")
     ROOT_ID = hashlib.sha1(ROOT.encode("utf-8", "replace")).hexdigest()[:12]
+
+    env_pw = os.environ.get("GALLERY_PASSWORD")
+    generated_pw = False
+    if args.password is not None:
+        if args.password == "":
+            PASSWORD = make_password()
+            generated_pw = True
+        else:
+            PASSWORD = args.password
+    elif env_pw:
+        PASSWORD = env_pw
+    else:
+        PASSWORD = None
 
     host = "0.0.0.0" if args.lan else "127.0.0.1"
     server = None
@@ -826,6 +1005,10 @@ def main():
         ip = lan_ip()
         if ip:
             print(f"Other devices: http://{ip}:{port}")
+    if generated_pw:
+        print(f"Password: {PASSWORD}")
+    elif PASSWORD is not None:
+        print("Password protection: enabled")
     print("Press Ctrl+C to stop.")
 
     if args.open:
