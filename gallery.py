@@ -289,6 +289,21 @@ function applyThumb(cached, img, loader, dur) {
   }
 }
 
+function isDarkFrame(ctx, w, h) {
+  try {
+    const d = ctx.getImageData(0, 0, w, h).data;
+    let lit = 0, total = 0;
+    const step = Math.max(4, Math.floor(d.length / 400) * 4);
+    for (let i = 0; i < d.length; i += step) {
+      total++;
+      if (d[i] + d[i + 1] + d[i + 2] > 45) lit++;
+    }
+    return total > 0 && lit / total < 0.05;
+  } catch (e) {
+    return false;
+  }
+}
+
 function makeThumb(v, img, loader, dur) {
   return done => {
     const cached = thumbCache.get(v.path);
@@ -298,39 +313,143 @@ function makeThumb(v, img, loader, dur) {
       return;
     }
     const t = document.createElement("video");
+    t.muted = true;
+    t.defaultMuted = true;
+    t.playsInline = true;
+    t.preload = "auto";
+    t.style.cssText = "position:fixed;left:-9999px;top:0;width:160px;height:90px;opacity:0;pointer-events:none;";
+    document.body.appendChild(t);
+
     let finished = false;
+    let points = [];
+    let attempt = 0;
+    let lastDataUrl = "";
+
     const finish = msg => {
       if (finished) return;
       finished = true;
+      clearTimeout(timer);
       if (msg) {
         loader.textContent = msg;
         thumbCache.set(v.path, { img: "", dur: t.duration || 0 });
       }
-      t.removeAttribute("src"); t.load();
+      t.pause();
+      t.removeAttribute("src");
+      t.load();
+      t.remove();
       done();
     };
-    const timer = setTimeout(() => finish("No preview"), 10000);
-    t.muted = true; t.playsInline = true; t.preload = "metadata";
-    t.src = url(v);
-    t.addEventListener("loadedmetadata", () => {
-      dur.textContent = fmtTime(t.duration);
-      dur.style.display = "block";
-      t.currentTime = Math.min(1, (t.duration || 4) * 0.25);
-    });
-    t.addEventListener("seeked", () => {
+
+    const timer = setTimeout(() => {
+      if (lastDataUrl) {
+        thumbCache.set(v.path, { img: lastDataUrl, dur: t.duration || 0 });
+        applyThumb(thumbCache.get(v.path), img, loader, dur);
+        finish();
+      } else {
+        finish("No preview");
+      }
+    }, 15000);
+
+    function seekNext() {
+      if (finished) return;
+      if (attempt >= points.length) {
+        if (lastDataUrl) {
+          thumbCache.set(v.path, { img: lastDataUrl, dur: t.duration || 0 });
+          applyThumb(thumbCache.get(v.path), img, loader, dur);
+          finish();
+        } else {
+          finish("No preview");
+        }
+        return;
+      }
+      t.currentTime = points[attempt++];
+    }
+
+    function captureFrame() {
+      if (finished) return;
       try {
+        const vw = t.videoWidth || 320;
+        const vh = t.videoHeight || 180;
         const c = document.createElement("canvas");
         c.width = 320;
-        c.height = Math.round(320 * (t.videoHeight || 180) / (t.videoWidth || 320));
-        c.getContext("2d").drawImage(t, 0, 0, c.width, c.height);
+        c.height = Math.max(1, Math.round(320 * vh / vw));
+        const ctx = c.getContext("2d");
+        ctx.drawImage(t, 0, 0, c.width, c.height);
+        const dark = isDarkFrame(ctx, c.width, c.height);
         const dataUrl = c.toDataURL("image/jpeg", 0.7);
+        lastDataUrl = dataUrl;
+        if (dark && attempt < points.length) {
+          seekNext();
+          return;
+        }
         thumbCache.set(v.path, { img: dataUrl, dur: t.duration || 0 });
         applyThumb(thumbCache.get(v.path), img, loader, dur);
-        clearTimeout(timer);
         finish();
-      } catch (e) { clearTimeout(timer); finish("No preview"); }
+      } catch (e) {
+        finish("No preview");
+      }
+    }
+
+    function waitForPaint() {
+      if (finished) return;
+      const afterPlay = () => {
+        if (finished) return;
+        let painted = false;
+        const donePaint = () => {
+          if (painted || finished) return;
+          painted = true;
+          t.pause();
+          captureFrame();
+        };
+        const fallback = setTimeout(donePaint, 400);
+        if (typeof t.requestVideoFrameCallback === "function") {
+          t.requestVideoFrameCallback(() => {
+            clearTimeout(fallback);
+            donePaint();
+          });
+        } else {
+          requestAnimationFrame(() => requestAnimationFrame(() => {
+            clearTimeout(fallback);
+            donePaint();
+          }));
+        }
+      };
+      const p = t.play();
+      if (p && typeof p.then === "function") {
+        p.then(afterPlay).catch(() => {
+          requestAnimationFrame(() => captureFrame());
+        });
+      } else {
+        afterPlay();
+      }
+    }
+
+    t.addEventListener("loadedmetadata", () => {
+      if (finished) return;
+      const d = t.duration;
+      if (d && !isNaN(d) && isFinite(d) && d > 0) {
+        dur.textContent = fmtTime(d);
+        dur.style.display = "block";
+        points = d > 4
+          ? [d * 0.1, d * 0.25, d * 0.5]
+          : [d * 0.25];
+      } else {
+        points = [0.5];
+      }
+      seekNext();
     });
-    t.addEventListener("error", () => { clearTimeout(timer); finish("No preview"); });
+
+    t.addEventListener("seeked", () => {
+      if (finished) return;
+      if (t.readyState >= 2) {
+        waitForPaint();
+      } else {
+        t.addEventListener("canplay", waitForPaint, { once: true });
+      }
+    });
+
+    t.addEventListener("error", () => finish("No preview"));
+    t.src = url(v);
   };
 }
 
@@ -762,7 +881,8 @@ class Handler(BaseHTTPRequestHandler):
             for k, v in extra_headers.items():
                 self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(data)
+        if not getattr(self, "_head_only", False):
+            self.wfile.write(data)
 
     def send_redirect(self, location, status=302, extra_headers=None):
         self.send_response(status)
@@ -785,6 +905,13 @@ class Handler(BaseHTTPRequestHandler):
             "application/json",
             status=401,
         )
+
+    def do_HEAD(self):
+        self._head_only = True
+        try:
+            self.do_GET()
+        finally:
+            self._head_only = False
 
     def do_GET(self):
         path = unquote(self.path.split("?", 1)[0])
@@ -931,6 +1058,8 @@ class Handler(BaseHTTPRequestHandler):
         if status == 206:
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
         self.end_headers()
+        if getattr(self, "_head_only", False):
+            return
 
         with open(path, "rb") as f:
             f.seek(start)
