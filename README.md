@@ -1,4 +1,4 @@
-# Video Gallery
+# localflix
 
 A one-file video gallery for any folder. Drop `gallery.py` anywhere, run it, and browse your videos in the browser. Needs only Python 3, nothing to install.
 
