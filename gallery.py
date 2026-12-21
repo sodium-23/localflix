@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
 """
-Video gallery that works in ANY folder.
+Local File Server & Media Browser that works in ANY folder.
 
 Usage:
     python3 gallery.py                     # use the folder you are in
-    python3 gallery.py /path/to/videos     # use another folder
+    python3 gallery.py /path/to/folder     # use another folder
     python3 gallery.py -p 9000             # different port
     python3 gallery.py --lan               # also reachable from other devices on your Wi-Fi
     python3 gallery.py --password          # require a generated random password
     python3 gallery.py --password=secret   # require a specific password (or set GALLERY_PASSWORD)
 
 Then open the address it prints (usually http://localhost:8000).
-Only needs Python 3, nothing to install.
+Only needs Python 3 standard library. Optional: ffmpeg for instant server-side thumbnails.
 """
 import argparse
 import hashlib
@@ -21,22 +21,43 @@ import mimetypes
 import os
 import re
 import secrets
+import shutil
 import socket
+import subprocess
+import tempfile
 import threading
 import time
 import webbrowser
+import zipfile
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, unquote
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
-EXTS = (".mp4", ".webm", ".mov", ".mkv", ".m4v", ".ogv", ".ogg", ".avi", ".3gp")
+# Strict extension filters per tab
+VIDEO_EXTS = (".mp4", ".mkv", ".webm", ".mov", ".avi")
+AUDIO_EXTS = (".ogg", ".mp3", ".wav", ".m4a", ".flac")
+IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif")
+
+ARCHIVE_EXTS = (".zip", ".tar", ".gz", ".bz2", ".xz", ".7z", ".rar")
+DOC_EXTS = (".pdf", ".txt", ".md", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".csv", ".epub")
+CODE_EXTS = (".py", ".js", ".ts", ".html", ".css", ".json", ".xml", ".yaml", ".yml", ".sh", ".c", ".cpp", ".java", ".rs", ".go")
+
 mimetypes.add_type("video/x-matroska", ".mkv")
 mimetypes.add_type("video/mp4", ".m4v")
+mimetypes.add_type("image/webp", ".webp")
+mimetypes.add_type("audio/flac", ".flac")
+mimetypes.add_type("audio/mp4", ".m4a")
+mimetypes.add_type("application/vnd.android.package-archive", ".apk")
 
 ROOT = os.getcwd()
 ROOT_ID = hashlib.sha1(ROOT.encode("utf-8", "replace")).hexdigest()[:12]
 PROGRESS_FILE = ".gallery_progress.json"
 PROGRESS_LOCK = threading.Lock()
+THUMB_CACHE_REL = os.path.join(".cache", "thumbs")
+THUMB_SEM = threading.Semaphore(2)
+FFMPEG_BIN = shutil.which("ffmpeg")
+
+BOOKMARK_NAMES = ("DCIM", "Movies", "Recordings", "Download")
 
 PASSWORD = None
 SESSION_COOKIE = "gallery_session"
@@ -49,22 +70,22 @@ LOGIN_PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Sign in - Videos</title>
+<title>Sign in - Local Files</title>
 <style>
   * { box-sizing: border-box; }
-  body { font-family: system-ui, -apple-system, sans-serif; background: #121212; color: #fff; margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; }
-  .box { width: 100%; max-width: 340px; background: #1e1e1e; border: 1px solid #2e2e2e; border-radius: 12px; padding: 24px; }
-  h1 { font-size: 1.25rem; margin: 0 0 8px; }
-  p { color: #999; font-size: 0.9rem; margin: 0 0 18px; }
-  input { width: 100%; background: #121212; color: #fff; border: 1px solid #3a3a3a; border-radius: 8px; padding: 10px 12px; font-size: 1rem; margin-bottom: 12px; }
-  button { width: 100%; background: #fff; color: #000; border: none; border-radius: 8px; padding: 10px 12px; font-size: 0.95rem; font-weight: 600; cursor: pointer; }
-  button:hover { background: #e6e6e6; }
+  body { font-family: system-ui, -apple-system, sans-serif; background: #0f1115; color: #f3f4f6; margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; }
+  .box { width: 100%; max-width: 340px; background: #171a21; border: 1px solid #2a303c; border-radius: 14px; padding: 24px; box-shadow: 0 12px 30px rgba(0,0,0,.45); }
+  h1 { font-size: 1.25rem; margin: 0 0 6px; }
+  p { color: #9ca3af; font-size: 0.9rem; margin: 0 0 18px; }
+  input { width: 100%; background: #0f1115; color: #fff; border: 1px solid #374151; border-radius: 9px; padding: 10px 12px; font-size: 1rem; margin-bottom: 12px; }
+  button { width: 100%; background: #4ea1ff; color: #0b1017; border: none; border-radius: 9px; padding: 10px 12px; font-size: 0.95rem; font-weight: 600; cursor: pointer; }
+  button:hover { background: #6bb2ff; }
   .err { color: #ff6b6b; font-size: 0.85rem; margin: 0 0 12px; }
 </style>
 </head>
 <body>
   <form class="box" method="post" action="/login">
-    <h1>Videos</h1>
+    <h1>Local Files</h1>
     <p>Enter the password to continue.</p>
     __ERROR__
     <input type="password" name="password" placeholder="Password" autocomplete="current-password" required autofocus>
@@ -79,140 +100,984 @@ PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Videos</title>
+<title>Local Files</title>
 <style>
+  :root {
+    --bg: #0f1115;
+    --surface: #161a22;
+    --card: #1c212b;
+    --card-hover: #232936;
+    --border: #2a3140;
+    --text: #f3f4f6;
+    --muted: #94a3b8;
+    --accent: #4ea1ff;
+    --accent-soft: rgba(78, 161, 255, 0.16);
+    --green: #22c55e;
+    --danger: #ef4444;
+    --sidebar-w: 244px;
+  }
   * { box-sizing: border-box; }
-  body { font-family: system-ui, -apple-system, sans-serif; background: #121212; color: #fff; margin: 0; padding: 20px; }
-  .header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-bottom: 20px; }
-  h1 { font-size: 1.4rem; margin: 0; margin-right: auto; }
-  .count { color: #888; font-size: 0.9rem; }
-  input, select { background: #1e1e1e; color: #fff; border: 1px solid #333; border-radius: 8px; padding: 8px 10px; font-size: 0.9rem; }
-  input { min-width: 180px; }
-  .cats { display: flex; gap: 8px; overflow-x: auto; margin-bottom: 16px; padding-bottom: 4px; }
-  .chip { background: #1e1e1e; color: #ccc; border: 1px solid #333; border-radius: 999px; padding: 6px 14px; font-size: .85rem; cursor: pointer; white-space: nowrap; }
-  .chip small { color: #888; margin-left: 6px; }
-  .chip.active { background: #fff; color: #000; border-color: #fff; }
-  .chip.active small { color: #555; }
-  .continue-wrap { display: none; margin-bottom: 24px; padding-bottom: 16px; border-bottom: 1px solid #262626; }
+  html, body { height: 100%; }
+  body {
+    font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    margin: 0;
+    display: flex;
+    overflow: hidden;
+  }
+  button, input, select { font-family: inherit; color: inherit; }
+
+  /* Sidebar */
+  .sidebar {
+    width: var(--sidebar-w);
+    flex-shrink: 0;
+    background: var(--surface);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    overflow-y: auto;
+    z-index: 40;
+    transition: transform .22s ease;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 16px 16px 12px;
+    border-bottom: 1px solid var(--border);
+  }
+  .brand-icon {
+    width: 32px;
+    height: 32px;
+    border-radius: 9px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .brand-text { min-width: 0; }
+  .brand-title { font-size: .95rem; font-weight: 700; line-height: 1.2; }
+  .brand-sub { font-size: .74rem; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  .nav-group { padding: 14px 10px 6px; }
+  .nav-label {
+    font-size: .7rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: .06em;
+    color: var(--muted);
+    padding: 0 10px 8px;
+  }
+  .nav-item {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 9px 10px;
+    border: none;
+    border-radius: 9px;
+    background: transparent;
+    color: #d1d5db;
+    font-size: .88rem;
+    cursor: pointer;
+    text-align: left;
+    transition: background .15s, color .15s;
+    margin-bottom: 2px;
+  }
+  .nav-item:hover { background: rgba(255,255,255,.06); color: #fff; }
+  .nav-item.active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+  .nav-item.missing { opacity: .48; }
+  .nav-item svg { width: 18px; height: 18px; flex-shrink: 0; }
+  .nav-item .nav-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+  .nav-badge {
+    font-size: .72rem;
+    color: var(--muted);
+    background: rgba(255,255,255,.06);
+    padding: 1px 7px;
+    border-radius: 999px;
+  }
+  .nav-item.active .nav-badge { background: rgba(78,161,255,.22); color: #bfe0ff; }
+  .sidebar-backdrop {
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: rgba(0,0,0,.6);
+    z-index: 35;
+  }
+
+  /* Main Shell */
+  .main-shell {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    position: relative;
+  }
+
+  /* Top Bar */
+  .topbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px 14px;
+    padding: 12px 18px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    z-index: 20;
+  }
+  .topbar-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex: 1 1 200px;
+  }
+  .menu-btn {
+    display: none;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 7px 9px;
+    cursor: pointer;
+    align-items: center;
+    justify-content: center;
+  }
+  .breadcrumbs {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    overflow-x: auto;
+    white-space: nowrap;
+    scrollbar-width: none;
+    font-size: .92rem;
+  }
+  .breadcrumbs::-webkit-scrollbar { display: none; }
+  .crumb {
+    background: none;
+    border: none;
+    color: var(--muted);
+    padding: 4px 6px;
+    border-radius: 6px;
+    cursor: pointer;
+    font-size: .9rem;
+  }
+  .crumb:hover { background: rgba(255,255,255,.07); color: #fff; }
+  .crumb.current { color: #fff; font-weight: 600; cursor: default; }
+  .crumb.current:hover { background: none; }
+  .crumb-sep { color: #4b5563; user-select: none; }
+
+  .topbar-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .search-wrap {
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+  .search-wrap svg {
+    position: absolute;
+    left: 10px;
+    width: 15px;
+    height: 15px;
+    color: var(--muted);
+    pointer-events: none;
+  }
+  .search-input {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 7px 10px 7px 31px;
+    font-size: .86rem;
+    width: 185px;
+    outline: none;
+  }
+  .search-input:focus { border-color: var(--accent); }
+  .sort-select {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 7px 10px;
+    font-size: .85rem;
+    cursor: pointer;
+  }
+  .view-toggle {
+    display: inline-flex;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 2px;
+  }
+  .view-btn {
+    background: transparent;
+    border: none;
+    color: var(--muted);
+    padding: 5px 8px;
+    border-radius: 7px;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .view-btn.active { background: var(--card-hover); color: #fff; }
+  .view-btn svg { width: 16px; height: 16px; }
+
+  .tool-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 7px 11px;
+    font-size: .84rem;
+    font-weight: 500;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .tool-btn:hover { background: var(--card-hover); }
+  .tool-btn.primary { background: var(--accent); color: #0a1019; border-color: var(--accent); font-weight: 600; }
+  .tool-btn.primary:hover { background: #6bb2ff; }
+  .tool-btn.active { background: var(--accent-soft); border-color: var(--accent); color: var(--accent); }
+  .tool-btn svg { width: 15px; height: 15px; }
+
+  .tasks-wrap { position: relative; }
+  .badge-dot {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 18px;
+    height: 18px;
+    padding: 0 5px;
+    border-radius: 999px;
+    background: var(--border);
+    color: var(--muted);
+    font-size: .72rem;
+    font-weight: 700;
+  }
+  .badge-dot.busy { background: var(--accent); color: #0a1019; }
+  .tasks-popover {
+    display: none;
+    position: absolute;
+    right: 0;
+    top: calc(100% + 8px);
+    width: 310px;
+    max-width: calc(100vw - 24px);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    box-shadow: 0 14px 36px rgba(0,0,0,.55);
+    padding: 12px;
+    z-index: 60;
+  }
+  .tasks-popover.open { display: block; }
+  .tasks-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: .84rem;
+    font-weight: 600;
+    margin-bottom: 10px;
+  }
+  .task-row {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+    margin-bottom: 8px;
+    font-size: .8rem;
+  }
+  .task-row:last-child { margin-bottom: 0; }
+  .task-top { display: flex; justify-content: space-between; gap: 8px; margin-bottom: 5px; }
+  .task-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .task-status { color: var(--muted); white-space: nowrap; font-size: .75rem; }
+  .task-bar { height: 4px; background: #262d3b; border-radius: 99px; overflow: hidden; }
+  .task-fill { height: 100%; background: var(--accent); width: 0%; transition: width .15s; }
+  .task-fill.done { background: var(--green); }
+  .task-fill.err { background: var(--danger); }
+
+  /* Selection Bar */
+  .select-bar {
+    display: none;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 9px 18px;
+    background: #172438;
+    border-bottom: 1px solid #29446b;
+    font-size: .85rem;
+  }
+  .select-bar.active { display: flex; }
+  .select-count { font-weight: 600; margin-right: auto; }
+
+  /* Content Scroll Area */
+  .content {
+    flex: 1;
+    overflow-y: auto;
+    padding: 18px;
+    position: relative;
+  }
+  .content.dragover::after {
+    content: "Drop files here to upload";
+    position: fixed;
+    inset: 16px;
+    border: 2px dashed var(--accent);
+    background: rgba(15, 17, 21, 0.85);
+    border-radius: 16px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 1.2rem;
+    font-weight: 600;
+    color: var(--accent);
+    z-index: 100;
+    pointer-events: none;
+  }
+  .status-line {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 14px;
+    font-size: .82rem;
+    color: var(--muted);
+  }
+  .notice {
+    background: rgba(78,161,255,.1);
+    border: 1px solid rgba(78,161,255,.3);
+    color: #cde4ff;
+    padding: 10px 14px;
+    border-radius: 10px;
+    margin-bottom: 16px;
+    font-size: .86rem;
+    display: none;
+  }
+  .notice.show { display: block; }
+
+  /* Continue Watching */
+  .continue-wrap {
+    display: none;
+    margin-bottom: 22px;
+    padding-bottom: 16px;
+    border-bottom: 1px solid var(--border);
+  }
   .continue-wrap.active { display: block; }
-  .section-title { font-size: 1rem; font-weight: 600; color: #ddd; margin: 0 0 12px; }
-  .continue-row { display: flex; gap: 14px; overflow-x: auto; padding-bottom: 6px; -webkit-overflow-scrolling: touch; }
+  .section-title { font-size: .95rem; font-weight: 600; color: #e5e7eb; margin: 0 0 12px; }
+  .continue-row {
+    display: flex;
+    gap: 14px;
+    overflow-x: auto;
+    padding-bottom: 6px;
+    -webkit-overflow-scrolling: touch;
+  }
   .continue-row .card { flex: 0 0 220px; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 16px; }
-  .card { background: #1e1e1e; border-radius: 10px; overflow: hidden; cursor: pointer; transition: transform .2s, box-shadow .2s; }
-  .card:hover { transform: translateY(-4px); box-shadow: 0 8px 20px rgba(0,0,0,.5); }
-  .thumb { position: relative; width: 100%; aspect-ratio: 16/9; background: #000; display: flex; align-items: center; justify-content: center; }
+
+  /* Grid View */
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(205px, 1fr));
+    gap: 15px;
+  }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: 11px;
+    overflow: hidden;
+    cursor: pointer;
+    transition: transform .16s ease, border-color .16s ease, box-shadow .16s ease;
+    display: flex;
+    flex-direction: column;
+    position: relative;
+  }
+  .card:hover { transform: translateY(-2px); border-color: #3d485e; box-shadow: 0 8px 22px rgba(0,0,0,.42); }
+  .card.selected { border-color: var(--accent); box-shadow: 0 0 0 2px rgba(78,161,255,.35); }
+  .thumb {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 16 / 9;
+    background: #0b0d12;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+  }
   .thumb img { width: 100%; height: 100%; object-fit: cover; display: none; }
-  .card.watched .thumb img { opacity: .65; }
-  .loader { font-size: .8rem; color: #777; }
-  .duration { position: absolute; bottom: 8px; right: 8px; background: rgba(0,0,0,.8); padding: 2px 6px; border-radius: 4px; font-size: .75rem; display: none; }
-  .prog-track { position: absolute; left: 0; right: 0; bottom: 0; height: 4px; background: rgba(255,255,255,.22); display: none; }
-  .prog-fill { height: 100%; background: #4ea1ff; width: 0%; }
-  .watch-btn { position: absolute; top: 8px; left: 8px; background: rgba(0,0,0,.72); color: #ccc; border: 1px solid rgba(255,255,255,.2); border-radius: 999px; padding: 3px 8px; font-size: .72rem; cursor: pointer; opacity: .8; transition: opacity .15s, background .15s; }
-  .watch-btn:hover { opacity: 1; background: rgba(0,0,0,.92); }
+  .card.watched .thumb img { opacity: .62; }
+  .thumb-svg {
+    width: 44px;
+    height: 44px;
+    opacity: .9;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .loader { font-size: .76rem; color: #64748b; }
+  .duration {
+    position: absolute;
+    bottom: 7px;
+    right: 7px;
+    background: rgba(0,0,0,.82);
+    color: #fff;
+    padding: 2px 6px;
+    border-radius: 5px;
+    font-size: .72rem;
+    font-weight: 600;
+    display: none;
+  }
+  .prog-track {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 4px;
+    background: rgba(255,255,255,.2);
+    display: none;
+  }
+  .prog-fill { height: 100%; background: var(--accent); width: 0%; }
+
+  /* Card Checkbox: hidden until hover or Select mode active */
+  .card-check {
+    position: absolute;
+    top: 7px;
+    left: 7px;
+    width: 24px;
+    height: 24px;
+    border-radius: 6px;
+    background: rgba(15, 17, 21, 0.78);
+    border: 1.5px solid rgba(255,255,255,.45);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    opacity: 0;
+    transition: opacity .15s, background .15s, border-color .15s;
+    z-index: 4;
+    cursor: pointer;
+    padding: 0;
+  }
+  .card:hover .card-check,
+  body.select-mode .card-check,
+  .card.selected .card-check { opacity: 1; }
+  .card.selected .card-check { background: var(--accent); border-color: var(--accent); color: #0a1019; }
+  .card-check svg { width: 14px; height: 14px; display: none; }
+  .card.selected .card-check svg { display: block; }
+
+  .watch-btn {
+    position: absolute;
+    top: 7px;
+    right: 7px;
+    background: rgba(0,0,0,.74);
+    color: #d1d5db;
+    border: 1px solid rgba(255,255,255,.22);
+    border-radius: 999px;
+    padding: 2px 8px;
+    font-size: .7rem;
+    cursor: pointer;
+    opacity: .85;
+    z-index: 3;
+  }
+  .watch-btn:hover { opacity: 1; background: rgba(0,0,0,.94); }
   .card.watched .watch-btn { background: #1f7a3e; border-color: #2ea043; color: #fff; opacity: 1; }
-  .dismiss-btn { position: absolute; top: 8px; right: 8px; background: rgba(0,0,0,.72); color: #ddd; border: 1px solid rgba(255,255,255,.2); border-radius: 50%; width: 24px; height: 24px; line-height: 20px; text-align: center; font-size: .85rem; cursor: pointer; padding: 0; }
-  .dismiss-btn:hover { background: rgba(190,45,45,.92); color: #fff; }
-  .meta { padding: 10px 12px; font-size: .85rem; color: #ccc; }
-  .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .sub { color: #777; font-size: .75rem; margin-top: 3px; display: flex; justify-content: space-between; gap: 8px; }
-  .sub span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .empty { color: #888; padding: 40px 0; text-align: center; }
-  .modal { display: none; position: fixed; inset: 0; background: rgba(0,0,0,.94); flex-direction: column; align-items: center; justify-content: center; z-index: 1000; padding: 12px; }
+
+  .dismiss-btn {
+    position: absolute;
+    top: 7px;
+    right: 7px;
+    background: rgba(0,0,0,.74);
+    color: #e5e7eb;
+    border: 1px solid rgba(255,255,255,.22);
+    border-radius: 50%;
+    width: 24px;
+    height: 24px;
+    line-height: 20px;
+    text-align: center;
+    font-size: .85rem;
+    cursor: pointer;
+    padding: 0;
+    z-index: 3;
+  }
+  .dismiss-btn:hover { background: rgba(220,38,38,.92); color: #fff; }
+  .continue-row .watch-btn { right: 36px; }
+
+  .meta { padding: 10px 11px; display: flex; flex-direction: column; gap: 6px; flex: 1; }
+  .name {
+    font-size: .85rem;
+    font-weight: 500;
+    line-height: 1.3;
+    color: #f3f4f6;
+    display: -webkit-box;
+    -webkit-line-clamp: 2;
+    -webkit-box-orient: vertical;
+    overflow: hidden;
+    word-break: break-word;
+  }
+  .sub {
+    margin-top: auto;
+    color: var(--muted);
+    font-size: .74rem;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+  }
+  .sub-left { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+  .size-tag { white-space: nowrap; flex-shrink: 0; }
+
+  /* List View */
+  .list-table {
+    width: 100%;
+    border-collapse: collapse;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    overflow: hidden;
+    font-size: .87rem;
+  }
+  .list-table thead th {
+    text-align: left;
+    padding: 10px 12px;
+    color: var(--muted);
+    font-size: .74rem;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: .04em;
+    border-bottom: 1px solid var(--border);
+    background: rgba(255,255,255,.02);
+    white-space: nowrap;
+  }
+  .list-row {
+    border-bottom: 1px solid rgba(255,255,255,.04);
+    cursor: pointer;
+    transition: background .12s;
+  }
+  .list-row:last-child { border-bottom: none; }
+  .list-row:hover { background: var(--card-hover); }
+  .list-row.selected { background: rgba(78,161,255,.12); }
+  .list-row td { padding: 9px 12px; vertical-align: middle; }
+  .col-check { width: 34px; text-align: center; }
+  .col-icon { width: 38px; }
+  .list-icon {
+    width: 30px;
+    height: 30px;
+    border-radius: 7px;
+    background: var(--card);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .list-icon svg { width: 17px; height: 17px; }
+  .list-name-wrap { display: flex; flex-direction: column; min-width: 0; max-width: 44vw; }
+  .list-name { font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .list-sub { font-size: .74rem; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .col-type { color: var(--muted); text-transform: uppercase; font-size: .76rem; white-space: nowrap; }
+  .col-size { white-space: nowrap; color: #d1d5db; font-variant-numeric: tabular-nums; }
+  .col-date { white-space: nowrap; color: var(--muted); font-size: .8rem; }
+  .col-actions { white-space: nowrap; text-align: right; }
+  .row-act {
+    background: var(--card);
+    border: 1px solid var(--border);
+    color: #d1d5db;
+    border-radius: 7px;
+    padding: 4px 8px;
+    font-size: .76rem;
+    cursor: pointer;
+    text-decoration: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    margin-left: 4px;
+  }
+  .row-act:hover { background: #30394b; color: #fff; }
+  .row-act.watched { background: #1f7a3e; border-color: #2ea043; color: #fff; }
+  .row-checkbox { width: 16px; height: 16px; accent-color: var(--accent); cursor: pointer; }
+
+  .empty {
+    color: var(--muted);
+    padding: 56px 16px;
+    text-align: center;
+    font-size: .95rem;
+  }
+
+  /* Modal Viewer */
+  .modal {
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: rgba(6, 8, 12, 0.95);
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    z-index: 1000;
+    padding: 16px;
+  }
   .modal.active { display: flex; }
-  .modal video { max-width: 95vw; max-height: 78vh; border-radius: 8px; background: #000; }
-  .modal-bar { margin-top: 12px; display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px 14px; max-width: 95vw; }
-  .title { color: #ccc; font-size: .9rem; max-width: 65vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .modal video, .modal img.preview-img {
+    max-width: 94vw;
+    max-height: 76vh;
+    border-radius: 10px;
+    background: #000;
+    display: none;
+  }
+  .audio-stage {
+    display: none;
+    flex-direction: column;
+    align-items: center;
+    gap: 18px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 16px;
+    padding: 28px 24px;
+    width: min(440px, 92vw);
+  }
+  .audio-art {
+    width: 86px;
+    height: 86px;
+    border-radius: 20px;
+    background: var(--accent-soft);
+    color: var(--accent);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  .audio-stage audio { width: 100%; }
+  .modal-bar {
+    margin-top: 14px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 8px 14px;
+    max-width: 94vw;
+  }
+  .title {
+    color: #e5e7eb;
+    font-size: .9rem;
+    max-width: 65vw;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
   .modal-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: center; }
-  .resume-note { color: #7fb8ff; font-size: .8rem; }
-  .pill-btn { background: #262626; color: #eee; border: 1px solid #444; border-radius: 999px; padding: 5px 12px; font-size: .8rem; cursor: pointer; }
-  .pill-btn:hover { background: #333; }
+  .resume-note { color: var(--accent); font-size: .8rem; }
+  .pill-btn {
+    background: #232936;
+    color: #f3f4f6;
+    border: 1px solid #394357;
+    border-radius: 999px;
+    padding: 5px 12px;
+    font-size: .8rem;
+    cursor: pointer;
+    text-decoration: none;
+  }
+  .pill-btn:hover { background: #2f384a; }
   .pill-btn.active { background: #1f7a3e; border-color: #2ea043; color: #fff; }
-  .close, .nav { position: absolute; color: #fff; cursor: pointer; background: none; border: none; font-size: 2.2rem; padding: 10px 16px; }
-  .close { top: 10px; right: 14px; }
-  .nav.prev { left: 6px; top: 50%; }
-  .nav.next { right: 6px; top: 50%; }
+  .close, .nav {
+    position: absolute;
+    color: #fff;
+    cursor: pointer;
+    background: rgba(0,0,0,.35);
+    border: none;
+    border-radius: 50%;
+    width: 44px;
+    height: 44px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 1.8rem;
+  }
+  .close:hover, .nav:hover { background: rgba(255,255,255,.15); }
+  .close { top: 14px; right: 16px; }
+  .nav.prev { left: 12px; top: 50%; transform: translateY(-50%); }
+  .nav.next { right: 12px; top: 50%; transform: translateY(-50%); }
+
+  .toast {
+    position: fixed;
+    bottom: 20px;
+    left: 50%;
+    transform: translateX(-50%) translateY(20px);
+    background: #222938;
+    border: 1px solid var(--border);
+    color: #fff;
+    padding: 9px 16px;
+    border-radius: 999px;
+    font-size: .84rem;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity .2s, transform .2s;
+    z-index: 1200;
+  }
+  .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+
+  /* Mobile */
+  @media (max-width: 860px) {
+    .menu-btn { display: inline-flex; }
+    .sidebar {
+      position: fixed;
+      top: 0;
+      left: 0;
+      bottom: 0;
+      transform: translateX(-100%);
+    }
+    .sidebar.open { transform: translateX(0); }
+    .sidebar-backdrop.open { display: block; }
+    .topbar { padding: 10px 12px; }
+    .content { padding: 12px; }
+    .search-input { width: 135px; }
+    .grid { grid-template-columns: repeat(auto-fill, minmax(154px, 1fr)); gap: 11px; }
+    .col-type, .col-date { display: none; }
+    .list-name-wrap { max-width: 46vw; }
+    .tool-label { display: none; }
+  }
 </style>
 </head>
 <body>
-  <div class="header">
-    <h1>Videos</h1>
-    <input id="search" type="search" placeholder="Search...">
-    <select id="sort">
-      <option value="new">Newest</option>
-      <option value="old">Oldest</option>
-      <option value="name">Name</option>
-      <option value="big">Largest</option>
-    </select>
-    <span class="count" id="count">Scanning...</span>
+  <div class="sidebar-backdrop" id="backdrop"></div>
+  <aside class="sidebar" id="sidebar">
+    <div class="brand">
+      <div class="brand-icon">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+      </div>
+      <div class="brand-text">
+        <div class="brand-title">Local Files</div>
+        <div class="brand-sub" id="rootName">Loading...</div>
+      </div>
+    </div>
+
+    <div class="nav-group">
+      <div class="nav-label">Quick Access</div>
+      <button class="nav-item active" data-tab="home" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V20h14V9.5"/></svg>
+        <span class="nav-name">Home</span>
+      </button>
+      <button class="nav-item" data-tab="videos" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="5" width="15" height="14" rx="2"/><path d="m17 10 5-3v10l-5-3z"/></svg>
+        <span class="nav-name">Videos</span>
+        <span class="nav-badge" id="badge-videos"></span>
+      </button>
+      <button class="nav-item" data-tab="images" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="m21 15-5-5L5 20"/></svg>
+        <span class="nav-name">Images</span>
+        <span class="nav-badge" id="badge-images"></span>
+      </button>
+      <button class="nav-item" data-tab="audio" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+        <span class="nav-name">Audio</span>
+        <span class="nav-badge" id="badge-audio"></span>
+      </button>
+      <button class="nav-item" data-tab="downloads" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v12"/><path d="m7 10 5 5 5-5"/><path d="M5 20h14"/></svg>
+        <span class="nav-name">Downloads</span>
+        <span class="nav-badge" id="badge-downloads"></span>
+      </button>
+    </div>
+
+    <div class="nav-group">
+      <div class="nav-label">Storage Bookmarks</div>
+      <div id="bookmarks"></div>
+    </div>
+  </aside>
+
+  <div class="main-shell">
+    <header class="topbar">
+      <div class="topbar-left">
+        <button class="menu-btn" id="menuBtn" type="button" title="Menu">
+          <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+        </button>
+        <nav class="breadcrumbs" id="breadcrumbs"></nav>
+      </div>
+
+      <div class="topbar-right">
+        <div class="search-wrap">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.3-4.3"/></svg>
+          <input class="search-input" id="search" type="search" placeholder="Search...">
+        </div>
+
+        <select class="sort-select" id="sort" title="Sort">
+          <option value="new">Newest</option>
+          <option value="old">Oldest</option>
+          <option value="name">Name</option>
+          <option value="big">Largest</option>
+          <option value="small">Smallest</option>
+        </select>
+
+        <div class="view-toggle" role="group" aria-label="View mode">
+          <button class="view-btn active" id="gridBtn" type="button" title="Grid view">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+          </button>
+          <button class="view-btn" id="listBtn" type="button" title="List view">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></svg>
+          </button>
+        </div>
+
+        <button class="tool-btn" id="selectModeBtn" type="button" title="Toggle select mode">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="3"/><path d="m9 12 2 2 4-4"/></svg>
+          <span class="tool-label">Select</span>
+        </button>
+
+        <button class="tool-btn primary" id="uploadBtn" type="button" title="Upload files to current folder">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M5 20h14"/></svg>
+          <span class="tool-label">Upload</span>
+        </button>
+        <input id="uploadInput" type="file" multiple hidden>
+
+        <div class="tasks-wrap">
+          <button class="tool-btn" id="tasksBtn" type="button" title="Queue & Tasks">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 6v6l4 2"/><circle cx="12" cy="12" r="9"/></svg>
+            <span class="tool-label">Tasks</span>
+            <span class="badge-dot" id="tasksBadge">0</span>
+          </button>
+          <div class="tasks-popover" id="tasksPopover">
+            <div class="tasks-head">
+              <span>Queue &amp; Tasks</span>
+              <button class="row-act" id="clearTasksBtn" type="button">Clear done</button>
+            </div>
+            <div id="tasksList"><div class="task-status">No active tasks</div></div>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <div class="select-bar" id="selectBar">
+      <span class="select-count" id="selectCount">0 selected</span>
+      <button class="tool-btn" id="selectAllBtn" type="button">Select all</button>
+      <button class="tool-btn primary" id="zipDownloadBtn" type="button">Download ZIP</button>
+      <button class="tool-btn" id="bulkWatchBtn" type="button">Mark watched</button>
+      <button class="tool-btn" id="cancelSelectBtn" type="button">Done</button>
+    </div>
+
+    <main class="content" id="content">
+      <div class="notice" id="notice"></div>
+      <div class="status-line">
+        <span id="count">Loading...</span>
+        <span id="thumbEngine"></span>
+      </div>
+
+      <div class="continue-wrap" id="continueWrap">
+        <h2 class="section-title">Continue watching</h2>
+        <div class="continue-row" id="continueRow"></div>
+      </div>
+
+      <div id="itemsHost"></div>
+    </main>
   </div>
-
-  <div class="cats" id="cats"></div>
-
-  <div class="continue-wrap" id="continueWrap">
-    <h2 class="section-title">Continue watching</h2>
-    <div class="continue-row" id="continueRow"></div>
-  </div>
-
-  <div class="grid" id="grid"></div>
 
   <div class="modal" id="modal">
-    <button class="close" id="close">&times;</button>
-    <button class="nav prev" id="prev">&#8249;</button>
-    <button class="nav next" id="next">&#8250;</button>
+    <button class="close" id="close" type="button">&times;</button>
+    <button class="nav prev" id="prev" type="button">&#8249;</button>
+    <button class="nav next" id="next" type="button">&#8250;</button>
+
     <video id="player" controls autoplay playsinline></video>
+    <img id="imgViewer" class="preview-img" alt="">
+    <div class="audio-stage" id="audioStage">
+      <div class="audio-art">
+        <svg viewBox="0 0 24 24" width="42" height="42" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+      </div>
+      <audio id="audioPlayer" controls autoplay></audio>
+    </div>
+
     <div class="modal-bar">
       <div class="title" id="title"></div>
       <div class="modal-actions">
         <span class="resume-note" id="resumeNote"></span>
         <button class="pill-btn" id="restartBtn" type="button">Restart</button>
         <button class="pill-btn" id="watchToggleBtn" type="button">Mark watched</button>
+        <a class="pill-btn" id="modalDownloadBtn" download>Download</a>
       </div>
     </div>
   </div>
 
+  <div class="toast" id="toast"></div>
+
 <script>
 const $ = id => document.getElementById(id);
-const grid = $("grid"), count = $("count"), modal = $("modal"), player = $("player");
+const itemsHost = $("itemsHost"), count = $("count"), modal = $("modal");
+const player = $("player"), imgViewer = $("imgViewer"), audioStage = $("audioStage"), audioPlayer = $("audioPlayer");
 const continueWrap = $("continueWrap"), continueRow = $("continueRow");
 
-let videos = [], shown = [], idx = -1, observer = null;
-const ALL = "\u0000all";
-let cat = ALL;
-const catOf = v => { const i = v.path.indexOf("/"); return i > -1 ? v.path.slice(0, i) : "(this folder)"; };
+let serverInfo = { root_id: "local", root_name: "Home", has_ffmpeg: false, bookmarks: [], counts: {} };
+let mode = "browse"; // "browse" | "videos" | "images" | "audio" | "downloads"
+let currentDir = "";
+let viewMode = "grid"; // "grid" | "list"
+let userPickedView = false;
 
-function renderCats() {
-  const counts = {};
-  videos.forEach(v => { const c = catOf(v); counts[c] = (counts[c] || 0) + 1; });
-  const names = Object.keys(counts).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
-  if (cat !== ALL && !counts[cat]) cat = ALL;
-  const box = $("cats");
-  box.innerHTML = "";
-  const add = (label, key, n) => {
-    const b = document.createElement("button");
-    b.className = "chip" + (key === cat ? " active" : "");
-    b.textContent = label;
-    const sm = document.createElement("small");
-    sm.textContent = n;
-    b.appendChild(sm);
-    b.onclick = () => { cat = key; renderCats(); render(); };
-    box.appendChild(b);
-  };
-  add("All", ALL, videos.length);
-  names.forEach(n => add(n, n, counts[n]));
-}
-let rootId = "local", progress = {};
+let rawItems = [];
+let shown = [];
+let allVideos = [];
+let previewList = [];
+let idx = -1;
+let observer = null;
+
+let rootId = "local";
+let progress = {};
 let currentVideo = null, playerReady = false, pendingSeek = 0, lastSaveAt = 0;
-const thumbCache = new Map();
 
-const url = v => "/v/" + v.path.split("/").map(encodeURIComponent).join("/");
+let selectMode = false;
+const selectedPaths = new Set();
+const thumbCache = new Map();
+const tasks = [];
+let taskSeq = 1;
+
+const fileUrl = (path, dl) => "/f/" + path.split("/").map(encodeURIComponent).join("/") + (dl ? "?download=1" : "");
+const thumbUrl = path => "/api/thumb?path=" + encodeURIComponent(path);
+
 const fmtTime = s => {
   if (!s || isNaN(s)) return "";
   const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), sec = Math.floor(s % 60);
   return (h ? h + ":" + String(m).padStart(2, "0") : m) + ":" + String(sec).padStart(2, "0");
 };
-const fmtSize = b => b > 1e9 ? (b / 1e9).toFixed(1) + " GB" : (b / 1e6).toFixed(1) + " MB";
+const fmtSize = b => {
+  if (b == null) return "";
+  if (b >= 1e9) return (b / 1e9).toFixed(1) + " GB";
+  if (b >= 1e6) return (b / 1e6).toFixed(1) + " MB";
+  if (b >= 1e3) return (b / 1e3).toFixed(1) + " KB";
+  return b + " B";
+};
+const fmtDate = ts => {
+  if (!ts) return "";
+  const d = new Date(ts * 1000);
+  return d.toLocaleDateString(undefined, { year: "numeric", month: "short", day: "numeric" });
+};
 
+function showToast(msg) {
+  const t = $("toast");
+  t.textContent = msg;
+  t.classList.add("show");
+  clearTimeout(t._tid);
+  t._tid = setTimeout(() => t.classList.remove("show"), 2400);
+}
+
+function showNotice(msg) {
+  const n = $("notice");
+  if (!msg) { n.classList.remove("show"); n.textContent = ""; return; }
+  n.textContent = msg;
+  n.classList.add("show");
+}
+
+function iconSvg(type, size) {
+  const sz = size || 24;
+  const map = {
+    folder: `<svg viewBox="0 0 24 24" width="${sz}" height="${sz}" fill="none" stroke="#f59e0b" stroke-width="1.8"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>`,
+    video: `<svg viewBox="0 0 24 24" width="${sz}" height="${sz}" fill="none" stroke="#4ea1ff" stroke-width="1.8"><rect x="2" y="5" width="15" height="14" rx="2"/><path d="m17 10 5-3v10l-5-3z"/></svg>`,
+    image: `<svg viewBox="0 0 24 24" width="${sz}" height="${sz}" fill="none" stroke="#34d399" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="8.5" cy="9.5" r="1.5"/><path d="m21 15-5-5L5 20"/></svg>`,
+    audio: `<svg viewBox="0 0 24 24" width="${sz}" height="${sz}" fill="none" stroke="#c084fc" stroke-width="1.8"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>`,
+    archive: `<svg viewBox="0 0 24 24" width="${sz}" height="${sz}" fill="none" stroke="#fbbf24" stroke-width="1.8"><rect x="4" y="3" width="16" height="18" rx="2"/><path d="M12 3v18M10 7h4M10 11h4M10 15h4"/></svg>`,
+    apk: `<svg viewBox="0 0 24 24" width="${sz}" height="${sz}" fill="none" stroke="#4ade80" stroke-width="1.8"><rect x="5" y="8" width="14" height="11" rx="2"/><path d="M8 8a4 4 0 0 1 8 0M9 4l1.5 2M15 4l-1.5 2"/></svg>`,
+    pdf: `<svg viewBox="0 0 24 24" width="${sz}" height="${sz}" fill="none" stroke="#f87171" stroke-width="1.8"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M9 15h6M9 11h2"/></svg>`,
+    doc: `<svg viewBox="0 0 24 24" width="${sz}" height="${sz}" fill="none" stroke="#60a5fa" stroke-width="1.8"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6M8 13h8M8 17h6"/></svg>`,
+    code: `<svg viewBox="0 0 24 24" width="${sz}" height="${sz}" fill="none" stroke="#38bdf8" stroke-width="1.8"><path d="m8 9-4 3 4 3M16 9l4 3-4 3M13 6l-2 12"/></svg>`,
+    file: `<svg viewBox="0 0 24 24" width="${sz}" height="${sz}" fill="none" stroke="#94a3b8" stroke-width="1.8"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/></svg>`
+  };
+  return map[type] || map.file;
+}
+
+/* Progress storage */
 function localKey() { return "gallery_progress_" + rootId; }
 function loadLocal() {
   try { return JSON.parse(localStorage.getItem(localKey()) || "{}") || {}; }
@@ -222,21 +1087,18 @@ function saveLocal() {
   try { localStorage.setItem(localKey(), JSON.stringify(progress)); }
   catch (e) {}
 }
-
 function isContinue(entry) {
   if (!entry || entry.watched) return false;
   if (!entry.time || entry.time < 5) return false;
   if (entry.duration && entry.time >= entry.duration - 2) return false;
   return true;
 }
-
 function isNearEnd(t, d) {
   if (!d || isNaN(d) || d <= 0) return false;
   if (t / d >= 0.9) return true;
   if (d >= 60 && d - t <= 10) return true;
   return false;
 }
-
 function setProgress(path, data, useBeacon) {
   if (data.clear) {
     delete progress[path];
@@ -249,7 +1111,6 @@ function setProgress(path, data, useBeacon) {
     };
   }
   saveLocal();
-
   const body = JSON.stringify(Object.assign({ path }, data));
   if (useBeacon && navigator.sendBeacon) {
     navigator.sendBeacon("/api/progress", new Blob([body], { type: "application/json" }));
@@ -260,30 +1121,81 @@ function setProgress(path, data, useBeacon) {
     headers: { "Content-Type": "application/json" },
     body,
     keepalive: true
-  }).then(r => {
-    if (r.status === 401) location.href = "/login";
-  }).catch(() => {});
+  }).then(r => { if (r.status === 401) location.href = "/login"; }).catch(() => {});
 }
 
-// Thumbnails are made 3 at a time so big folders don't freeze the page
-const queue = []; let active = 0;
-function enqueue(job) { queue.push(job); pump(); }
-function pump() {
-  while (active < 3 && queue.length) {
-    active++;
-    queue.shift()(() => { active--; pump(); });
+/* Queue & Tasks Manager */
+const thumbQueue = [];
+let thumbActive = 0;
+
+function renderTasks() {
+  const activeUploads = tasks.filter(t => t.state === "running").length;
+  const thumbPending = thumbActive + thumbQueue.length;
+  const totalBusy = activeUploads + (thumbPending > 0 ? 1 : 0);
+
+  const badge = $("tasksBadge");
+  badge.textContent = activeUploads + thumbPending;
+  badge.classList.toggle("busy", totalBusy > 0);
+
+  const list = $("tasksList");
+  const rows = [];
+  if (thumbPending > 0) {
+    rows.push(
+      '<div class="task-row">' +
+        '<div class="task-top"><span class="task-name">Generating thumbnails</span><span class="task-status">' + thumbPending + ' queued</span></div>' +
+        '<div class="task-bar"><div class="task-fill" style="width:60%"></div></div>' +
+      '</div>'
+    );
+  }
+  tasks.slice().reverse().slice(0, 12).forEach(t => {
+    const cls = t.state === "done" ? "done" : (t.state === "error" ? "err" : "");
+    const statusText = t.state === "done" ? "Done" : (t.state === "error" ? (t.err || "Failed") : Math.round(t.pct) + "%");
+    rows.push(
+      '<div class="task-row">' +
+        '<div class="task-top"><span class="task-name"></span><span class="task-status">' + statusText + '</span></div>' +
+        '<div class="task-bar"><div class="task-fill ' + cls + '" style="width:' + Math.round(t.pct) + '%"></div></div>' +
+      '</div>'
+    );
+  });
+  if (!rows.length) {
+    list.innerHTML = '<div class="task-status">No active tasks</div>';
+    return;
+  }
+  list.innerHTML = rows.join("");
+  const nameEls = list.querySelectorAll(".task-name");
+  const offset = thumbPending > 0 ? 1 : 0;
+  tasks.slice().reverse().slice(0, 12).forEach((t, i) => {
+    if (nameEls[i + offset]) nameEls[i + offset].textContent = t.name;
+  });
+}
+
+function enqueueThumb(job) {
+  thumbQueue.push(job);
+  renderTasks();
+  pumpThumbs();
+}
+function pumpThumbs() {
+  while (thumbActive < 3 && thumbQueue.length) {
+    thumbActive++;
+    renderTasks();
+    thumbQueue.shift()(() => {
+      thumbActive--;
+      renderTasks();
+      pumpThumbs();
+    });
   }
 }
 
+/* Thumbnail Pipeline (Server Cache First -> Client Fallback + Cache Upload) */
 function applyThumb(cached, img, loader, dur) {
   if (cached.img) {
     img.src = cached.img;
     img.style.display = "block";
-    loader.style.display = "none";
-  } else {
+    if (loader) loader.style.display = "none";
+  } else if (loader) {
     loader.textContent = "No preview";
   }
-  if (cached.dur) {
+  if (cached.dur && dur) {
     dur.textContent = fmtTime(cached.dur);
     dur.style.display = "block";
   }
@@ -299,12 +1211,141 @@ function isDarkFrame(ctx, w, h) {
       if (d[i] + d[i + 1] + d[i + 2] > 45) lit++;
     }
     return total > 0 && lit / total < 0.05;
-  } catch (e) {
-    return false;
-  }
+  } catch (e) { return false; }
 }
 
-function makeThumb(v, img, loader, dur) {
+function uploadThumbCache(path, blob) {
+  if (!blob || blob.size > 250000) return;
+  fetch(thumbUrl(path), {
+    method: "POST",
+    headers: { "Content-Type": "image/jpeg" },
+    body: blob
+  }).catch(() => {});
+}
+
+function makeVideoThumbClient(v, img, loader, dur, done) {
+  const t = document.createElement("video");
+  t.muted = true;
+  t.defaultMuted = true;
+  t.playsInline = true;
+  t.preload = "auto";
+  t.style.cssText = "position:fixed;left:-9999px;top:0;width:160px;height:90px;opacity:0;pointer-events:none;";
+  document.body.appendChild(t);
+
+  let finished = false, points = [], attempt = 0, lastDataUrl = "", lastBlob = null;
+
+  const finish = msg => {
+    if (finished) return;
+    finished = true;
+    clearTimeout(timer);
+    if (msg) {
+      if (loader) loader.textContent = msg;
+      thumbCache.set(v.path, { img: "", dur: t.duration || 0 });
+    }
+    t.pause();
+    t.removeAttribute("src");
+    t.load();
+    t.remove();
+    done();
+  };
+
+  const commit = (dataUrl, blob) => {
+    const entry = { img: dataUrl, dur: t.duration || 0 };
+    thumbCache.set(v.path, entry);
+    applyThumb(entry, img, loader, dur);
+    if (blob) uploadThumbCache(v.path, blob);
+    finish();
+  };
+
+  const timer = setTimeout(() => {
+    if (lastDataUrl) commit(lastDataUrl, lastBlob);
+    else finish("No preview");
+  }, 15000);
+
+  function seekNext() {
+    if (finished) return;
+    if (attempt >= points.length) {
+      if (lastDataUrl) commit(lastDataUrl, lastBlob);
+      else finish("No preview");
+      return;
+    }
+    t.currentTime = points[attempt++];
+  }
+
+  function captureFrame() {
+    if (finished) return;
+    try {
+      const vw = t.videoWidth || 320, vh = t.videoHeight || 180;
+      const c = document.createElement("canvas");
+      c.width = 320;
+      c.height = Math.max(1, Math.round(320 * vh / vw));
+      const ctx = c.getContext("2d");
+      ctx.drawImage(t, 0, 0, c.width, c.height);
+      const dark = isDarkFrame(ctx, c.width, c.height);
+      const dataUrl = c.toDataURL("image/jpeg", 0.72);
+      lastDataUrl = dataUrl;
+      if (dark && attempt < points.length) {
+        seekNext();
+        return;
+      }
+      if (c.toBlob) {
+        c.toBlob(blob => {
+          lastBlob = blob;
+          commit(dataUrl, blob);
+        }, "image/jpeg", 0.72);
+      } else {
+        commit(dataUrl, null);
+      }
+    } catch (e) { finish("No preview"); }
+  }
+
+  function waitForPaint() {
+    if (finished) return;
+    const afterPlay = () => {
+      if (finished) return;
+      let painted = false;
+      const donePaint = () => {
+        if (painted || finished) return;
+        painted = true;
+        t.pause();
+        captureFrame();
+      };
+      const fallback = setTimeout(donePaint, 400);
+      if (typeof t.requestVideoFrameCallback === "function") {
+        t.requestVideoFrameCallback(() => { clearTimeout(fallback); donePaint(); });
+      } else {
+        requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(fallback); donePaint(); }));
+      }
+    };
+    const p = t.play();
+    if (p && typeof p.then === "function") {
+      p.then(afterPlay).catch(() => requestAnimationFrame(captureFrame));
+    } else {
+      afterPlay();
+    }
+  }
+
+  t.addEventListener("loadedmetadata", () => {
+    if (finished) return;
+    const d = t.duration;
+    if (d && !isNaN(d) && isFinite(d) && d > 0) {
+      if (dur) { dur.textContent = fmtTime(d); dur.style.display = "block"; }
+      points = d > 4 ? [d * 0.1, d * 0.25, d * 0.5] : [d * 0.25];
+    } else {
+      points = [0.5];
+    }
+    seekNext();
+  });
+  t.addEventListener("seeked", () => {
+    if (finished) return;
+    if (t.readyState >= 2) waitForPaint();
+    else t.addEventListener("canplay", waitForPaint, { once: true });
+  });
+  t.addEventListener("error", () => finish("No preview"));
+  t.src = fileUrl(v.path);
+}
+
+function loadThumbJob(v, img, loader, dur) {
   return done => {
     const cached = thumbCache.get(v.path);
     if (cached) {
@@ -312,236 +1353,379 @@ function makeThumb(v, img, loader, dur) {
       done();
       return;
     }
-    const t = document.createElement("video");
-    t.muted = true;
-    t.defaultMuted = true;
-    t.playsInline = true;
-    t.preload = "auto";
-    t.style.cssText = "position:fixed;left:-9999px;top:0;width:160px;height:90px;opacity:0;pointer-events:none;";
-    document.body.appendChild(t);
-
-    let finished = false;
-    let points = [];
-    let attempt = 0;
-    let lastDataUrl = "";
-
-    const finish = msg => {
-      if (finished) return;
-      finished = true;
-      clearTimeout(timer);
-      if (msg) {
-        loader.textContent = msg;
-        thumbCache.set(v.path, { img: "", dur: t.duration || 0 });
-      }
-      t.pause();
-      t.removeAttribute("src");
-      t.load();
-      t.remove();
-      done();
-    };
-
-    const timer = setTimeout(() => {
-      if (lastDataUrl) {
-        thumbCache.set(v.path, { img: lastDataUrl, dur: t.duration || 0 });
-        applyThumb(thumbCache.get(v.path), img, loader, dur);
-        finish();
-      } else {
-        finish("No preview");
-      }
-    }, 15000);
-
-    function seekNext() {
-      if (finished) return;
-      if (attempt >= points.length) {
-        if (lastDataUrl) {
-          thumbCache.set(v.path, { img: lastDataUrl, dur: t.duration || 0 });
-          applyThumb(thumbCache.get(v.path), img, loader, dur);
-          finish();
-        } else {
-          finish("No preview");
-        }
-        return;
-      }
-      t.currentTime = points[attempt++];
-    }
-
-    function captureFrame() {
-      if (finished) return;
-      try {
-        const vw = t.videoWidth || 320;
-        const vh = t.videoHeight || 180;
-        const c = document.createElement("canvas");
-        c.width = 320;
-        c.height = Math.max(1, Math.round(320 * vh / vw));
-        const ctx = c.getContext("2d");
-        ctx.drawImage(t, 0, 0, c.width, c.height);
-        const dark = isDarkFrame(ctx, c.width, c.height);
-        const dataUrl = c.toDataURL("image/jpeg", 0.7);
-        lastDataUrl = dataUrl;
-        if (dark && attempt < points.length) {
-          seekNext();
+    fetch(thumbUrl(v.path))
+      .then(r => {
+        if (r.status === 401) { location.href = "/login"; throw new Error("auth"); }
+        if (!r.ok) return null;
+        return r.blob();
+      })
+      .then(blob => {
+        if (blob) {
+          const objUrl = URL.createObjectURL(blob);
+          const prog = progress[v.path];
+          const entry = { img: objUrl, dur: (prog && prog.duration) || 0 };
+          thumbCache.set(v.path, entry);
+          applyThumb(entry, img, loader, dur);
+          done();
           return;
         }
-        thumbCache.set(v.path, { img: dataUrl, dur: t.duration || 0 });
-        applyThumb(thumbCache.get(v.path), img, loader, dur);
-        finish();
-      } catch (e) {
-        finish("No preview");
-      }
-    }
-
-    function waitForPaint() {
-      if (finished) return;
-      const afterPlay = () => {
-        if (finished) return;
-        let painted = false;
-        const donePaint = () => {
-          if (painted || finished) return;
-          painted = true;
-          t.pause();
-          captureFrame();
-        };
-        const fallback = setTimeout(donePaint, 400);
-        if (typeof t.requestVideoFrameCallback === "function") {
-          t.requestVideoFrameCallback(() => {
-            clearTimeout(fallback);
-            donePaint();
-          });
-        } else {
-          requestAnimationFrame(() => requestAnimationFrame(() => {
-            clearTimeout(fallback);
-            donePaint();
-          }));
+        if (v.type === "image") {
+          const direct = fileUrl(v.path);
+          thumbCache.set(v.path, { img: direct, dur: 0 });
+          applyThumb({ img: direct, dur: 0 }, img, loader, dur);
+          done();
+          return;
         }
-      };
-      const p = t.play();
-      if (p && typeof p.then === "function") {
-        p.then(afterPlay).catch(() => {
-          requestAnimationFrame(() => captureFrame());
-        });
-      } else {
-        afterPlay();
-      }
-    }
-
-    t.addEventListener("loadedmetadata", () => {
-      if (finished) return;
-      const d = t.duration;
-      if (d && !isNaN(d) && isFinite(d) && d > 0) {
-        dur.textContent = fmtTime(d);
-        dur.style.display = "block";
-        points = d > 4
-          ? [d * 0.1, d * 0.25, d * 0.5]
-          : [d * 0.25];
-      } else {
-        points = [0.5];
-      }
-      seekNext();
-    });
-
-    t.addEventListener("seeked", () => {
-      if (finished) return;
-      if (t.readyState >= 2) {
-        waitForPaint();
-      } else {
-        t.addEventListener("canplay", waitForPaint, { once: true });
-      }
-    });
-
-    t.addEventListener("error", () => finish("No preview"));
-    t.src = url(v);
+        makeVideoThumbClient(v, img, loader, dur, done);
+      })
+      .catch(() => {
+        if (v.type === "image") {
+          const direct = fileUrl(v.path);
+          thumbCache.set(v.path, { img: direct, dur: 0 });
+          applyThumb({ img: direct, dur: 0 }, img, loader, dur);
+          done();
+        } else {
+          makeVideoThumbClient(v, img, loader, dur, done);
+        }
+      });
   };
 }
 
-function buildCard(v, onOpen, isContinueCard) {
-  const slash = v.path.lastIndexOf("/");
-  const base = v.path.slice(slash + 1);
-  const folder = slash > -1 ? v.path.slice(0, slash) : "";
-  const entry = progress[v.path];
-  const cached = thumbCache.get(v.path);
+/* Selection Helpers */
+function updateSelectUI() {
+  document.body.classList.toggle("select-mode", selectMode || selectedPaths.size > 0);
+  $("selectModeBtn").classList.toggle("active", selectMode);
+  const bar = $("selectBar");
+  bar.classList.toggle("active", selectMode || selectedPaths.size > 0);
+  $("selectCount").textContent = selectedPaths.size + " selected";
+
+  const hasVideo = Array.from(selectedPaths).some(p => {
+    const item = shown.find(x => x.path === p);
+    return item && item.type === "video";
+  });
+  $("bulkWatchBtn").style.display = hasVideo ? "" : "none";
+  $("zipDownloadBtn").disabled = selectedPaths.size === 0;
+}
+
+function toggleSelect(path, forceState) {
+  if (forceState === true) selectedPaths.add(path);
+  else if (forceState === false) selectedPaths.delete(path);
+  else if (selectedPaths.has(path)) selectedPaths.delete(path);
+  else selectedPaths.add(path);
+  updateSelectUI();
+  renderCurrentView();
+}
+
+/* Sidebar & Breadcrumbs */
+function renderSidebar() {
+  $("rootName").textContent = serverInfo.root_name || "Home";
+  $("thumbEngine").textContent = serverInfo.has_ffmpeg ? "Server thumbnail cache (ffmpeg)" : "Cached browser thumbnails";
+
+  const c = serverInfo.counts || {};
+  ["videos", "images", "audio", "downloads"].forEach(k => {
+    const el = $("badge-" + k);
+    if (el) el.textContent = c[k] != null ? c[k] : "";
+  });
+
+  document.querySelectorAll(".nav-item[data-tab]").forEach(btn => {
+    const tab = btn.dataset.tab;
+    const isAct = (tab === "home" && mode === "browse" && currentDir === "") || (tab === mode);
+    btn.classList.toggle("active", isAct);
+  });
+
+  const bmBox = $("bookmarks");
+  bmBox.innerHTML = "";
+  (serverInfo.bookmarks || []).forEach(bm => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    const isActive = mode === "browse" && (currentDir === bm.path || currentDir.startsWith(bm.path + "/"));
+    btn.className = "nav-item" + (isActive ? " active" : "") + (bm.exists ? "" : " missing");
+    btn.innerHTML =
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>' +
+      '<span class="nav-name">/' + bm.name + '</span>';
+    btn.onclick = () => {
+      closeSidebar();
+      if (!bm.exists) {
+        showNotice("/" + bm.name + " was not found inside the served folder (" + serverInfo.root_name + ").");
+        return;
+      }
+      navigateBrowse(bm.path);
+    };
+    bmBox.appendChild(btn);
+  });
+}
+
+function renderBreadcrumbs() {
+  const box = $("breadcrumbs");
+  box.innerHTML = "";
+  const addCrumb = (label, isCurrent, onClick) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "crumb" + (isCurrent ? " current" : "");
+    b.textContent = label;
+    if (!isCurrent && onClick) b.onclick = onClick;
+    box.appendChild(b);
+  };
+  const addSep = () => {
+    const s = document.createElement("span");
+    s.className = "crumb-sep";
+    s.textContent = "/";
+    box.appendChild(s);
+  };
+
+  if (mode !== "browse") {
+    addCrumb("Home", false, () => navigateBrowse(""));
+    addSep();
+    const label = mode.charAt(0).toUpperCase() + mode.slice(1);
+    addCrumb(label, true);
+    return;
+  }
+
+  const parts = currentDir ? currentDir.split("/").filter(Boolean) : [];
+  addCrumb("Home", parts.length === 0, () => navigateBrowse(""));
+  let acc = "";
+  parts.forEach((p, i) => {
+    addSep();
+    acc = acc ? acc + "/" + p : p;
+    const target = acc;
+    addCrumb(p, i === parts.length - 1, () => navigateBrowse(target));
+  });
+}
+
+function setViewMode(next, manual) {
+  viewMode = next;
+  if (manual) userPickedView = true;
+  $("gridBtn").classList.toggle("active", viewMode === "grid");
+  $("listBtn").classList.toggle("active", viewMode === "list");
+  renderCurrentView();
+}
+
+/* Card & Row Builders */
+function buildGridCard(item, onOpen, isContinueCard) {
+  const entry = progress[item.path];
+  const cached = thumbCache.get(item.path);
+  const isSelected = selectedPaths.has(item.path);
 
   const card = document.createElement("div");
-  card.className = "card" + (entry && entry.watched ? " watched" : "");
-  card.title = v.path;
+  card.className = "card" + (entry && entry.watched ? " watched" : "") + (isSelected ? " selected" : "");
+  card.title = item.path;
+
+  const isMediaThumb = item.type === "video" || item.type === "image";
+  const thumbInner = isMediaThumb
+    ? '<span class="loader">Loading...</span><img alt="" loading="lazy">'
+    : '<div class="thumb-svg">' + iconSvg(item.is_dir ? "folder" : item.type, 42) + '</div>';
+
   card.innerHTML =
     '<div class="thumb">' +
-      '<span class="loader">Loading...</span>' +
-      '<img alt="">' +
-      '<button class="watch-btn" type="button"></button>' +
+      thumbInner +
+      (!item.is_dir && !isContinueCard
+        ? '<button class="card-check" type="button" title="Select"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><path d="m5 12 5 5L20 7"/></svg></button>'
+        : '') +
+      (item.type === "video" ? '<button class="watch-btn" type="button"></button>' : '') +
       (isContinueCard ? '<button class="dismiss-btn" type="button" title="Remove from Continue watching">&times;</button>' : '') +
-      '<span class="duration"></span>' +
-      '<div class="prog-track"><div class="prog-fill"></div></div>' +
+      (item.type === "video" ? '<span class="duration"></span><div class="prog-track"><div class="prog-fill"></div></div>' : '') +
     '</div>' +
-    '<div class="meta"><div class="name"></div><div class="sub"><span></span><span></span></div></div>';
+    '<div class="meta">' +
+      '<div class="name"></div>' +
+      '<div class="sub"><span class="sub-left"></span><span class="size-tag"></span></div>' +
+    '</div>';
 
-  card.querySelector(".name").textContent = base;
-  const subs = card.querySelectorAll(".sub span");
-  if (isContinueCard && entry) {
-    subs[0].textContent = entry.duration
+  card.querySelector(".name").textContent = item.name;
+  const subLeft = card.querySelector(".sub-left");
+  const sizeTag = card.querySelector(".size-tag");
+
+  if (item.is_dir) {
+    subLeft.textContent = "Folder";
+    sizeTag.textContent = item.items_count != null ? item.items_count + " items" : "";
+  } else if (isContinueCard && entry) {
+    subLeft.textContent = entry.duration
       ? fmtTime(entry.time) + " / " + fmtTime(entry.duration)
       : "At " + fmtTime(entry.time);
+    sizeTag.textContent = fmtSize(item.size);
   } else {
-    subs[0].textContent = folder || "";
+    const slash = item.path.lastIndexOf("/");
+    subLeft.textContent = slash > -1 && mode !== "browse" ? item.path.slice(0, slash) : (item.ext ? item.ext.slice(1).toUpperCase() : item.type);
+    sizeTag.textContent = fmtSize(item.size);
   }
-  subs[1].textContent = fmtSize(v.size);
+
+  const checkBtn = card.querySelector(".card-check");
+  if (checkBtn) {
+    checkBtn.addEventListener("click", e => {
+      e.stopPropagation();
+      toggleSelect(item.path);
+    });
+  }
 
   const watchBtn = card.querySelector(".watch-btn");
-  watchBtn.textContent = entry && entry.watched ? "✓ Watched" : "✓";
-  watchBtn.title = entry && entry.watched ? "Mark as unwatched" : "Mark as watched";
-  watchBtn.addEventListener("click", e => {
-    e.stopPropagation();
-    const cur = progress[v.path];
-    if (cur && cur.watched) {
-      setProgress(v.path, { clear: true });
-    } else {
-      const dur = (cur && cur.duration) || (cached && cached.dur) || 0;
-      setProgress(v.path, { time: 0, duration: dur, watched: true, updated: Math.floor(Date.now() / 1000) });
-    }
-    render();
-  });
+  if (watchBtn) {
+    watchBtn.textContent = entry && entry.watched ? "✓ Watched" : "✓";
+    watchBtn.title = entry && entry.watched ? "Mark as unwatched" : "Mark as watched";
+    watchBtn.addEventListener("click", e => {
+      e.stopPropagation();
+      const cur = progress[item.path];
+      if (cur && cur.watched) {
+        setProgress(item.path, { clear: true });
+      } else {
+        const durVal = (cur && cur.duration) || (cached && cached.dur) || 0;
+        setProgress(item.path, { time: 0, duration: durVal, watched: true, updated: Math.floor(Date.now() / 1000) });
+      }
+      renderCurrentView();
+    });
+  }
 
   if (isContinueCard) {
     card.querySelector(".dismiss-btn").addEventListener("click", e => {
       e.stopPropagation();
-      setProgress(v.path, { clear: true });
-      render();
+      setProgress(item.path, { clear: true });
+      renderCurrentView();
     });
   }
 
-  const progTrack = card.querySelector(".prog-track");
-  const progFill = card.querySelector(".prog-fill");
-  if (isContinue(entry)) {
-    const durVal = entry.duration || (cached && cached.dur) || 0;
-    const pct = durVal > 0 ? Math.min(100, Math.max(2, (entry.time / durVal) * 100)) : 20;
-    progTrack.style.display = "block";
-    progFill.style.width = pct.toFixed(1) + "%";
-  }
-
-  const img = card.querySelector("img");
-  const loader = card.querySelector(".loader");
-  const dur = card.querySelector(".duration");
-  if (cached) {
-    applyThumb(cached, img, loader, dur);
-  } else {
-    if (entry && entry.duration) {
-      dur.textContent = fmtTime(entry.duration);
-      dur.style.display = "block";
+  if (item.type === "video") {
+    const progTrack = card.querySelector(".prog-track");
+    const progFill = card.querySelector(".prog-fill");
+    if (isContinue(entry)) {
+      const durVal = entry.duration || (cached && cached.dur) || 0;
+      const pct = durVal > 0 ? Math.min(100, Math.max(2, (entry.time / durVal) * 100)) : 20;
+      progTrack.style.display = "block";
+      progFill.style.width = pct.toFixed(1) + "%";
     }
-    card._start = () => enqueue(makeThumb(v, img, loader, dur));
-    observer.observe(card);
   }
 
-  card.addEventListener("click", onOpen);
+  if (isMediaThumb) {
+    const img = card.querySelector("img");
+    const loader = card.querySelector(".loader");
+    const dur = card.querySelector(".duration");
+    if (cached) {
+      applyThumb(cached, img, loader, dur);
+    } else {
+      if (dur && entry && entry.duration) {
+        dur.textContent = fmtTime(entry.duration);
+        dur.style.display = "block";
+      }
+      card._start = () => enqueueThumb(loadThumbJob(item, img, loader, dur));
+      observer.observe(card);
+    }
+  }
+
+  card.addEventListener("click", () => {
+    if ((selectMode || selectedPaths.size > 0) && !item.is_dir && !isContinueCard) {
+      toggleSelect(item.path);
+      return;
+    }
+    onOpen();
+  });
+
   return card;
 }
 
+function buildListTable(items) {
+  const table = document.createElement("table");
+  table.className = "list-table";
+  table.innerHTML =
+    '<thead><tr>' +
+      '<th class="col-check"></th>' +
+      '<th class="col-icon"></th>' +
+      '<th>Name</th>' +
+      '<th class="col-type">Type</th>' +
+      '<th class="col-size">Size</th>' +
+      '<th class="col-date">Modified</th>' +
+      '<th class="col-actions">Actions</th>' +
+    '</tr></thead><tbody></tbody>';
+
+  const tbody = table.querySelector("tbody");
+  items.forEach(item => {
+    const tr = document.createElement("tr");
+    const entry = progress[item.path];
+    const isSel = selectedPaths.has(item.path);
+    tr.className = "list-row" + (isSel ? " selected" : "");
+
+    const typeLabel = item.is_dir ? "Folder" : (item.ext ? item.ext.slice(1).toUpperCase() : item.type);
+    const sizeLabel = item.is_dir ? (item.items_count != null ? item.items_count + " items" : "—") : fmtSize(item.size);
+    const slash = item.path.lastIndexOf("/");
+    const parentHint = mode !== "browse" && slash > -1 ? item.path.slice(0, slash) : "";
+
+    tr.innerHTML =
+      '<td class="col-check">' + (!item.is_dir ? '<input class="row-checkbox" type="checkbox"' + (isSel ? ' checked' : '') + '>' : '') + '</td>' +
+      '<td class="col-icon"><div class="list-icon">' + iconSvg(item.is_dir ? "folder" : item.type, 18) + '</div></td>' +
+      '<td><div class="list-name-wrap"><span class="list-name"></span>' + (parentHint ? '<span class="list-sub"></span>' : '') + '</div></td>' +
+      '<td class="col-type">' + typeLabel + '</td>' +
+      '<td class="col-size">' + sizeLabel + '</td>' +
+      '<td class="col-date">' + fmtDate(item.mtime) + '</td>' +
+      '<td class="col-actions"></td>';
+
+    tr.querySelector(".list-name").textContent = item.name;
+    if (parentHint) tr.querySelector(".list-sub").textContent = parentHint;
+
+    const cb = tr.querySelector(".row-checkbox");
+    if (cb) {
+      cb.addEventListener("click", e => e.stopPropagation());
+      cb.addEventListener("change", () => toggleSelect(item.path, cb.checked));
+    }
+
+    const actCell = tr.querySelector(".col-actions");
+    if (!item.is_dir) {
+      if (item.type === "video") {
+        const wb = document.createElement("button");
+        wb.type = "button";
+        wb.className = "row-act" + (entry && entry.watched ? " watched" : "");
+        wb.textContent = entry && entry.watched ? "✓ Watched" : "✓";
+        wb.title = entry && entry.watched ? "Mark unwatched" : "Mark watched";
+        wb.onclick = e => {
+          e.stopPropagation();
+          if (entry && entry.watched) setProgress(item.path, { clear: true });
+          else setProgress(item.path, { time: 0, duration: (entry && entry.duration) || 0, watched: true, updated: Math.floor(Date.now() / 1000) });
+          renderCurrentView();
+        };
+        actCell.appendChild(wb);
+      }
+
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "row-act";
+      copyBtn.textContent = "Link";
+      copyBtn.title = "Copy direct link";
+      copyBtn.onclick = e => {
+        e.stopPropagation();
+        const fullUrl = location.origin + fileUrl(item.path);
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(fullUrl).then(() => showToast("Link copied")).catch(() => showToast(fullUrl));
+        } else {
+          showToast(fullUrl);
+        }
+      };
+      actCell.appendChild(copyBtn);
+
+      const dl = document.createElement("a");
+      dl.className = "row-act";
+      dl.href = fileUrl(item.path, true);
+      dl.download = item.name;
+      dl.textContent = "Save";
+      dl.onclick = e => e.stopPropagation();
+      actCell.appendChild(dl);
+    }
+
+    tr.addEventListener("click", () => {
+      if ((selectMode || selectedPaths.size > 0) && !item.is_dir) {
+        toggleSelect(item.path);
+        return;
+      }
+      openItem(item);
+    });
+    tbody.appendChild(tr);
+  });
+  return table;
+}
+
+/* Continue Watching Row */
 function renderContinue(q) {
   continueRow.innerHTML = "";
-  if (q || cat !== ALL) {
+  const showRow = !q && ((mode === "browse" && currentDir === "") || mode === "videos");
+  if (!showRow) {
     continueWrap.classList.remove("active");
     return;
   }
-  const items = videos
+  const items = allVideos
     .filter(v => isContinue(progress[v.path]))
     .sort((a, b) => (progress[b.path].updated || 0) - (progress[a.path].updated || 0));
 
@@ -551,26 +1735,35 @@ function renderContinue(q) {
   }
   continueWrap.classList.add("active");
   items.forEach(v => {
-    const targetIdx = shown.findIndex(x => x.path === v.path);
-    const card = buildCard(v, () => {
-      if (targetIdx > -1) openPlayer(targetIdx);
-    }, true);
+    const card = buildGridCard(v, () => openPreviewFromList(items, v.path), true);
     continueRow.appendChild(card);
   });
 }
 
-function render() {
-  const q = $("search").value.toLowerCase();
+/* Main Render */
+function renderCurrentView() {
+  const q = $("search").value.trim().toLowerCase();
   const s = $("sort").value;
-  shown = videos.filter(v => (cat === ALL || catOf(v) === cat) && v.path.toLowerCase().includes(q));
-  shown.sort((a, b) =>
-    s === "name" ? a.path.localeCompare(b.path, undefined, { numeric: true }) :
-    s === "old" ? a.mtime - b.mtime :
-    s === "big" ? b.size - a.size :
-    b.mtime - a.mtime);
-  count.textContent = shown.length === videos.length ? shown.length + " videos" : shown.length + " / " + videos.length + " videos";
 
-  queue.length = 0;
+  shown = rawItems.filter(it => !q || it.name.toLowerCase().includes(q) || it.path.toLowerCase().includes(q));
+  shown.sort((a, b) => {
+    if (a.is_dir !== b.is_dir) return a.is_dir ? -1 : 1;
+    if (s === "name") return a.name.localeCompare(b.name, undefined, { numeric: true });
+    if (s === "old") return a.mtime - b.mtime;
+    if (s === "big") return b.size - a.size;
+    if (s === "small") return a.size - b.size;
+    return b.mtime - a.mtime;
+  });
+
+  const dirsCount = shown.filter(x => x.is_dir).length;
+  const filesCount = shown.length - dirsCount;
+  const parts = [];
+  if (dirsCount) parts.push(dirsCount + (dirsCount === 1 ? " folder" : " folders"));
+  if (filesCount || !dirsCount) parts.push(filesCount + (filesCount === 1 ? " file" : " files"));
+  count.textContent = parts.join(", ");
+
+  thumbQueue.length = 0;
+  renderTasks();
   if (observer) observer.disconnect();
   observer = new IntersectionObserver(entries => {
     entries.forEach(e => {
@@ -582,19 +1775,123 @@ function render() {
   }, { rootMargin: "300px" });
 
   renderContinue(q);
+  itemsHost.innerHTML = "";
 
-  grid.innerHTML = "";
   if (!shown.length) {
     const d = document.createElement("div");
     d.className = "empty";
-    d.textContent = videos.length ? "No matches" : "No videos found in this folder";
-    grid.appendChild(d);
+    d.textContent = rawItems.length ? "No matching files" : "This view is empty";
+    itemsHost.appendChild(d);
     return;
   }
 
-  shown.forEach((v, i) => {
-    grid.appendChild(buildCard(v, () => openPlayer(i), false));
+  if (viewMode === "list") {
+    itemsHost.appendChild(buildListTable(shown));
+  } else {
+    const gridEl = document.createElement("div");
+    gridEl.className = "grid";
+    shown.forEach(item => {
+      gridEl.appendChild(buildGridCard(item, () => openItem(item), false));
+    });
+    itemsHost.appendChild(gridEl);
+  }
+}
+
+/* Navigation */
+function applySmartDefaultView() {
+  if (userPickedView) return;
+  if (mode === "videos" || mode === "images") {
+    viewMode = "grid";
+  } else if (mode === "audio" || mode === "downloads") {
+    viewMode = "list";
+  } else {
+    const files = rawItems.filter(x => !x.is_dir);
+    const media = files.filter(x => x.type === "video" || x.type === "image").length;
+    viewMode = files.length > 0 && media / files.length >= 0.5 ? "grid" : "list";
+  }
+  $("gridBtn").classList.toggle("active", viewMode === "grid");
+  $("listBtn").classList.toggle("active", viewMode === "list");
+}
+
+function apiFetch(url) {
+  return fetch(url).then(r => {
+    if (r.status === 401) { location.href = "/login"; throw new Error("auth"); }
+    if (r.status === 403) { throw new Error("Access denied (outside root)"); }
+    if (!r.ok) { throw new Error("Request failed (" + r.status + ")"); }
+    return r.json();
   });
+}
+
+function navigateBrowse(dir) {
+  mode = "browse";
+  currentDir = (dir || "").replace(/^\/+|\/+$/g, "");
+  selectedPaths.clear();
+  updateSelectUI();
+  showNotice("");
+  renderSidebar();
+  renderBreadcrumbs();
+  count.textContent = "Loading...";
+
+  apiFetch("/api/browse?path=" + encodeURIComponent(currentDir))
+    .then(data => {
+      rawItems = data.items || [];
+      applySmartDefaultView();
+      renderCurrentView();
+    })
+    .catch(e => {
+      if (e && e.message === "auth") return;
+      showNotice(e.message || "Could not open folder");
+      rawItems = [];
+      renderCurrentView();
+    });
+}
+
+function navigateTab(tab) {
+  if (tab === "home") { navigateBrowse(""); return; }
+  mode = tab;
+  selectedPaths.clear();
+  updateSelectUI();
+  showNotice("");
+  renderSidebar();
+  renderBreadcrumbs();
+  count.textContent = "Scanning...";
+
+  apiFetch("/api/files?tab=" + encodeURIComponent(tab))
+    .then(data => {
+      rawItems = data.items || [];
+      if (tab === "videos") allVideos = rawItems.slice();
+      applySmartDefaultView();
+      renderCurrentView();
+    })
+    .catch(e => {
+      if (e && e.message === "auth") return;
+      showNotice(e.message || "Could not load files");
+      rawItems = [];
+      renderCurrentView();
+    });
+}
+
+/* Media Modal Viewer */
+function openItem(item) {
+  if (item.is_dir) {
+    navigateBrowse(item.path);
+    return;
+  }
+  if (item.type === "video" || item.type === "image" || item.type === "audio") {
+    const sameType = shown.filter(x => !x.is_dir && x.type === item.type);
+    openPreviewFromList(sameType, item.path);
+    return;
+  }
+  if (item.type === "pdf" || item.type === "code" || item.ext === ".txt" || item.ext === ".md") {
+    window.open(fileUrl(item.path), "_blank", "noopener");
+  } else {
+    const a = document.createElement("a");
+    a.href = fileUrl(item.path, true);
+    a.download = item.name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
 }
 
 function updateModalWatchBtn() {
@@ -622,46 +1919,83 @@ function saveCurrentProgress(forceEnded, useBeacon) {
   updateModalWatchBtn();
 }
 
-function openPlayer(i) {
-  if (i < 0 || i >= shown.length) return;
+function stopMedia() {
   if (currentVideo && playerReady && !player.ended) {
     saveCurrentProgress(false, false);
   }
-  idx = i;
-  currentVideo = shown[i];
-  playerReady = false;
-  lastSaveAt = 0;
-
-  const entry = progress[currentVideo.path];
-  pendingSeek = isContinue(entry) ? entry.time : 0;
-  $("resumeNote").textContent = pendingSeek ? "Resumed at " + fmtTime(pendingSeek) : "";
-  updateModalWatchBtn();
-
-  player.src = url(currentVideo);
-  $("title").textContent = currentVideo.path;
-  modal.classList.add("active");
-}
-
-function closePlayer() {
-  if (currentVideo && playerReady && !player.ended) {
-    saveCurrentProgress(false, false);
-  }
-  modal.classList.remove("active");
   player.pause();
   player.removeAttribute("src");
   player.load();
-  idx = -1;
+  player.style.display = "none";
+
+  imgViewer.removeAttribute("src");
+  imgViewer.style.display = "none";
+
+  audioPlayer.pause();
+  audioPlayer.removeAttribute("src");
+  audioPlayer.load();
+  audioStage.style.display = "none";
+
   currentVideo = null;
   playerReady = false;
   pendingSeek = 0;
-  render();
+}
+
+function openPreviewFromList(list, path) {
+  const i = list.findIndex(x => x.path === path);
+  if (i < 0) return;
+  previewList = list;
+  openPreviewIndex(i);
+}
+
+function openPreviewIndex(i) {
+  if (i < 0 || i >= previewList.length) return;
+  stopMedia();
+  idx = i;
+  const item = previewList[i];
+
+  $("title").textContent = item.path;
+  $("modalDownloadBtn").href = fileUrl(item.path, true);
+  $("modalDownloadBtn").download = item.name;
+  $("prev").style.display = i > 0 ? "flex" : "none";
+  $("next").style.display = i < previewList.length - 1 ? "flex" : "none";
+
+  const isVid = item.type === "video";
+  $("restartBtn").style.display = isVid ? "" : "none";
+  $("watchToggleBtn").style.display = isVid ? "" : "none";
+  $("resumeNote").textContent = "";
+
+  if (isVid) {
+    currentVideo = item;
+    playerReady = false;
+    lastSaveAt = 0;
+    const entry = progress[item.path];
+    pendingSeek = isContinue(entry) ? entry.time : 0;
+    $("resumeNote").textContent = pendingSeek ? "Resumed at " + fmtTime(pendingSeek) : "";
+    updateModalWatchBtn();
+    player.style.display = "block";
+    player.src = fileUrl(item.path);
+  } else if (item.type === "image") {
+    imgViewer.style.display = "block";
+    imgViewer.src = fileUrl(item.path);
+  } else if (item.type === "audio") {
+    audioStage.style.display = "flex";
+    audioPlayer.src = fileUrl(item.path);
+  }
+
+  modal.classList.add("active");
+}
+
+function closeModal() {
+  stopMedia();
+  modal.classList.remove("active");
+  idx = -1;
+  renderCurrentView();
 }
 
 player.addEventListener("loadedmetadata", () => {
   if (pendingSeek > 0) {
-    if (!player.duration || pendingSeek < player.duration - 2) {
-      player.currentTime = pendingSeek;
-    }
+    if (!player.duration || pendingSeek < player.duration - 2) player.currentTime = pendingSeek;
     pendingSeek = 0;
   }
   playerReady = true;
@@ -674,21 +2008,19 @@ player.addEventListener("timeupdate", () => {
     saveCurrentProgress(false, false);
   }
 });
-player.addEventListener("pause", () => {
-  if (playerReady && !player.ended) saveCurrentProgress(false, false);
-});
+player.addEventListener("pause", () => { if (playerReady && !player.ended) saveCurrentProgress(false, false); });
 player.addEventListener("seeked", () => {
-  if (playerReady && !player.ended) {
-    lastSaveAt = Date.now();
-    saveCurrentProgress(false, false);
-  }
+  if (playerReady && !player.ended) { lastSaveAt = Date.now(); saveCurrentProgress(false, false); }
 });
 player.addEventListener("ended", () => {
   if (!currentVideo) return;
   saveCurrentProgress(true, false);
   playerReady = false;
-  if (idx + 1 < shown.length) openPlayer(idx + 1);
-  else render();
+  if (idx + 1 < previewList.length) openPreviewIndex(idx + 1);
+  else renderCurrentView();
+});
+audioPlayer.addEventListener("ended", () => {
+  if (idx + 1 < previewList.length) openPreviewIndex(idx + 1);
 });
 
 $("restartBtn").onclick = () => {
@@ -715,54 +2047,222 @@ $("watchToggleBtn").onclick = () => {
   updateModalWatchBtn();
 };
 
-$("close").onclick = closePlayer;
-$("prev").onclick = () => openPlayer(idx - 1);
-$("next").onclick = () => openPlayer(idx + 1);
-modal.addEventListener("click", e => { if (e.target === modal) closePlayer(); });
+$("close").onclick = closeModal;
+$("prev").onclick = () => openPreviewIndex(idx - 1);
+$("next").onclick = () => openPreviewIndex(idx + 1);
+modal.addEventListener("click", e => { if (e.target === modal) closeModal(); });
+
 document.addEventListener("keydown", e => {
   if (!modal.classList.contains("active")) return;
-  if (e.key === "Escape") closePlayer();
-  else if (e.key === "ArrowRight" && e.shiftKey) openPlayer(idx + 1);
-  else if (e.key === "ArrowLeft" && e.shiftKey) openPlayer(idx - 1);
+  if (e.key === "Escape") closeModal();
+  else if (e.key === "ArrowRight" && (e.shiftKey || !currentVideo)) openPreviewIndex(idx + 1);
+  else if (e.key === "ArrowLeft" && (e.shiftKey || !currentVideo)) openPreviewIndex(idx - 1);
 });
 document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "hidden" && currentVideo && playerReady && !player.ended) {
-    saveCurrentProgress(false, true);
-  }
+  if (document.visibilityState === "hidden" && currentVideo && playerReady && !player.ended) saveCurrentProgress(false, true);
 });
 window.addEventListener("pagehide", () => {
-  if (currentVideo && playerReady && !player.ended) {
-    saveCurrentProgress(false, true);
+  if (currentVideo && playerReady && !player.ended) saveCurrentProgress(false, true);
+});
+
+/* Upload Pipeline */
+function uploadFiles(fileList) {
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+  const targetDir = mode === "browse" ? currentDir : "";
+  $("tasksPopover").classList.add("open");
+
+  let remaining = files.length;
+  files.forEach(file => {
+    const task = { id: taskSeq++, name: "Upload: " + file.name, pct: 0, state: "running", err: "" };
+    tasks.push(task);
+    renderTasks();
+
+    const xhr = new XMLHttpRequest();
+    const qs = "dir=" + encodeURIComponent(targetDir) + "&name=" + encodeURIComponent(file.name);
+    xhr.open("POST", "/api/upload?" + qs, true);
+    xhr.upload.onprogress = e => {
+      if (e.lengthComputable) {
+        task.pct = (e.loaded / e.total) * 100;
+        renderTasks();
+      }
+    };
+    xhr.onload = () => {
+      if (xhr.status === 401) { location.href = "/login"; return; }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        task.pct = 100;
+        task.state = "done";
+      } else {
+        task.state = "error";
+        task.err = "HTTP " + xhr.status;
+      }
+      renderTasks();
+      remaining--;
+      if (remaining === 0) {
+        refreshInfo();
+        if (mode === "browse") navigateBrowse(currentDir);
+        else navigateTab(mode);
+      }
+    };
+    xhr.onerror = () => {
+      task.state = "error";
+      task.err = "Network error";
+      renderTasks();
+    };
+    xhr.send(file);
+  });
+}
+
+/* Mobile Sidebar & Controls */
+function closeSidebar() {
+  $("sidebar").classList.remove("open");
+  $("backdrop").classList.remove("open");
+}
+$("menuBtn").onclick = () => {
+  $("sidebar").classList.toggle("open");
+  $("backdrop").classList.toggle("open");
+};
+$("backdrop").onclick = closeSidebar;
+
+document.querySelectorAll(".nav-item[data-tab]").forEach(btn => {
+  btn.onclick = () => {
+    closeSidebar();
+    navigateTab(btn.dataset.tab);
+  };
+});
+
+$("gridBtn").onclick = () => setViewMode("grid", true);
+$("listBtn").onclick = () => setViewMode("list", true);
+$("search").addEventListener("input", renderCurrentView);
+$("sort").addEventListener("change", renderCurrentView);
+
+$("selectModeBtn").onclick = () => {
+  selectMode = !selectMode;
+  if (!selectMode) selectedPaths.clear();
+  updateSelectUI();
+  renderCurrentView();
+};
+$("cancelSelectBtn").onclick = () => {
+  selectMode = false;
+  selectedPaths.clear();
+  updateSelectUI();
+  renderCurrentView();
+};
+$("selectAllBtn").onclick = () => {
+  const selectable = shown.filter(x => !x.is_dir);
+  const allChecked = selectable.length > 0 && selectable.every(x => selectedPaths.has(x.path));
+  if (allChecked) selectedPaths.clear();
+  else selectable.forEach(x => selectedPaths.add(x.path));
+  updateSelectUI();
+  renderCurrentView();
+};
+$("bulkWatchBtn").onclick = () => {
+  const now = Math.floor(Date.now() / 1000);
+  selectedPaths.forEach(p => {
+    const it = shown.find(x => x.path === p);
+    if (it && it.type === "video") {
+      const cur = progress[p];
+      setProgress(p, { time: 0, duration: (cur && cur.duration) || 0, watched: true, updated: now });
+    }
+  });
+  showToast("Marked selected videos as watched");
+  renderCurrentView();
+};
+$("zipDownloadBtn").onclick = () => {
+  const paths = Array.from(selectedPaths);
+  if (!paths.length) return;
+  const task = { id: taskSeq++, name: "ZIP (" + paths.length + " files)", pct: 40, state: "running", err: "" };
+  tasks.push(task);
+  renderTasks();
+  fetch("/api/zip", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ paths })
+  })
+    .then(r => {
+      if (r.status === 401) { location.href = "/login"; throw new Error("auth"); }
+      if (!r.ok) throw new Error("ZIP failed");
+      return r.blob();
+    })
+    .then(blob => {
+      const u = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = u;
+      a.download = "files.zip";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(u), 5000);
+      task.pct = 100;
+      task.state = "done";
+      renderTasks();
+    })
+    .catch(e => {
+      if (e && e.message === "auth") return;
+      task.state = "error";
+      task.err = "Failed";
+      renderTasks();
+    });
+};
+
+$("uploadBtn").onclick = () => $("uploadInput").click();
+$("uploadInput").onchange = e => {
+  uploadFiles(e.target.files);
+  e.target.value = "";
+};
+
+const contentEl = $("content");
+contentEl.addEventListener("dragover", e => { e.preventDefault(); contentEl.classList.add("dragover"); });
+contentEl.addEventListener("dragleave", e => { if (e.target === contentEl) contentEl.classList.remove("dragover"); });
+contentEl.addEventListener("drop", e => {
+  e.preventDefault();
+  contentEl.classList.remove("dragover");
+  if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) uploadFiles(e.dataTransfer.files);
+});
+
+$("tasksBtn").onclick = e => {
+  e.stopPropagation();
+  $("tasksPopover").classList.toggle("open");
+};
+$("clearTasksBtn").onclick = () => {
+  for (let i = tasks.length - 1; i >= 0; i--) {
+    if (tasks[i].state !== "running") tasks.splice(i, 1);
+  }
+  renderTasks();
+};
+document.addEventListener("click", e => {
+  if (!$("tasksPopover").contains(e.target) && e.target !== $("tasksBtn")) {
+    $("tasksPopover").classList.remove("open");
   }
 });
-$("search").addEventListener("input", render);
-$("sort").addEventListener("change", render);
 
+function refreshInfo() {
+  return apiFetch("/api/info").then(info => {
+    serverInfo = info;
+    renderSidebar();
+  }).catch(() => {});
+}
+
+/* Bootstrap */
 Promise.all([
-  fetch("/api/videos").then(r => {
-    if (r.status === 401) { location.href = "/login"; throw new Error("auth"); }
-    if (!r.ok) throw new Error("load");
-    return r.json();
-  }),
-  fetch("/api/progress").then(r => {
-    if (r.status === 401) { location.href = "/login"; throw new Error("auth"); }
-    if (!r.ok) throw new Error("load");
-    return r.json();
-  }).catch(() => ({ root: "local", items: {}, has_file: false }))
-]).then(([list, prog]) => {
-  videos = list;
-  rootId = prog.root || "local";
+  apiFetch("/api/info"),
+  apiFetch("/api/progress").catch(() => ({ root: "local", items: {}, has_file: false })),
+  apiFetch("/api/files?tab=videos").catch(() => ({ items: [] }))
+]).then(([info, prog, vids]) => {
+  serverInfo = info;
+  rootId = prog.root || info.root_id || "local";
   if (prog.has_file || (prog.items && Object.keys(prog.items).length > 0)) {
     progress = prog.items || {};
     saveLocal();
   } else {
     progress = loadLocal();
   }
-  renderCats();
-  render();
+  allVideos = vids.items || [];
+  renderSidebar();
+  navigateBrowse("");
 }).catch(e => {
   if (e && e.message === "auth") return;
-  count.textContent = "Could not load the video list";
+  count.textContent = "Could not load files";
 });
 </script>
 </body>
@@ -770,8 +2270,62 @@ Promise.all([
 """
 
 
+def file_ext(name):
+    return os.path.splitext(name)[1].lower()
+
+
 def is_video(path):
-    return path.lower().endswith(EXTS)
+    return file_ext(path) in VIDEO_EXTS
+
+
+def is_audio(path):
+    return file_ext(path) in AUDIO_EXTS
+
+
+def is_image(path):
+    return file_ext(path) in IMAGE_EXTS
+
+
+def file_kind(name):
+    ext = file_ext(name)
+    if ext in VIDEO_EXTS:
+        return "video"
+    if ext in IMAGE_EXTS:
+        return "image"
+    if ext in AUDIO_EXTS:
+        return "audio"
+    if ext == ".apk":
+        return "apk"
+    if ext == ".pdf":
+        return "pdf"
+    if ext in ARCHIVE_EXTS:
+        return "archive"
+    if ext in DOC_EXTS:
+        return "doc"
+    if ext in CODE_EXTS:
+        return "code"
+    return "file"
+
+
+def resolve_safe(rel_path):
+    """
+    Root Lock (Security):
+    Resolve requested_path against ROOT. If resolved escapes ROOT or touches
+    hidden dot-files/folders (like .cache, .git, .gallery_progress.json),
+    return (False, None) so the caller returns 403 Forbidden.
+    """
+    if rel_path is None or "\x00" in rel_path:
+        return False, None
+    cleaned = rel_path.replace("\\", "/").strip("/")
+    parts = [p for p in cleaned.split("/") if p]
+    for p in parts:
+        if p in (".", "..") or p.startswith("."):
+            return False, None
+    candidate = os.path.join(ROOT, *parts) if parts else ROOT
+    resolved = os.path.realpath(candidate)
+    if resolved != ROOT and not resolved.startswith(ROOT + os.sep):
+        return False, None
+    return True, resolved
 
 
 def make_password():
@@ -831,25 +2385,206 @@ def save_progress(data):
         return False
 
 
-def scan():
-    """Find every video under ROOT (including subfolders). Runs on each page load."""
+def thumb_cache_path(rel_path, mtime):
+    raw_key = f"{rel_path}:{mtime}"
+    cache_key = hashlib.sha256(raw_key.encode("utf-8", "replace")).hexdigest()[:24]
+    return os.path.join(ROOT, THUMB_CACHE_REL, cache_key + ".jpg")
+
+
+def generate_thumb_ffmpeg(src_path, dst_path, kind):
+    """Generate a JPEG thumbnail into .cache/thumbs/<key>.jpg if ffmpeg is installed."""
+    if not FFMPEG_BIN:
+        return False
+    cache_dir = os.path.dirname(dst_path)
+    try:
+        os.makedirs(cache_dir, exist_ok=True)
+    except OSError:
+        return False
+
+    tmp = dst_path + f".{os.getpid()}.{threading.get_ident()}.tmp.jpg"
+    commands = []
+    if kind == "video":
+        commands = [
+            [FFMPEG_BIN, "-y", "-v", "error", "-ss", "5", "-i", src_path, "-vframes", "1", "-vf", "scale=320:-2", "-q:v", "5", tmp],
+            [FFMPEG_BIN, "-y", "-v", "error", "-ss", "0.5", "-i", src_path, "-vframes", "1", "-vf", "scale=320:-2", "-q:v", "5", tmp],
+        ]
+    elif kind == "image":
+        commands = [
+            [FFMPEG_BIN, "-y", "-v", "error", "-i", src_path, "-vframes", "1", "-vf", "scale='min(320,iw)':-2", "-q:v", "5", tmp],
+        ]
+    else:
+        return False
+
+    with THUMB_SEM:
+        if os.path.isfile(dst_path):
+            return True
+        try:
+            for cmd in commands:
+                res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+                if res.returncode == 0 and os.path.isfile(tmp) and os.path.getsize(tmp) > 0:
+                    os.replace(tmp, dst_path)
+                    return True
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        finally:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+    return False
+
+
+def find_bookmark_dir(name):
+    """Find a top-level folder under ROOT matching bookmark name (case-insensitive)."""
+    try:
+        entries = list(os.scandir(ROOT))
+    except OSError:
+        return None
+    low = name.lower()
+    alts = {low}
+    if low == "download":
+        alts.add("downloads")
+    for e in entries:
+        if e.name.startswith("."):
+            continue
+        if e.name.lower() in alts and e.is_dir():
+            ok, resolved = resolve_safe(e.name)
+            if ok and resolved:
+                return e.name
+    return None
+
+
+def make_entry(full_path, name, is_dir, st, items_count=None):
+    rel = os.path.relpath(full_path, ROOT).replace(os.sep, "/")
+    if is_dir:
+        return {
+            "name": name,
+            "path": rel,
+            "is_dir": True,
+            "type": "folder",
+            "ext": "",
+            "size": 0,
+            "mtime": st.st_mtime,
+            "items_count": items_count,
+        }
+    return {
+        "name": name,
+        "path": rel,
+        "is_dir": False,
+        "type": file_kind(name),
+        "ext": file_ext(name),
+        "size": st.st_size,
+        "mtime": st.st_mtime,
+    }
+
+
+def browse_dir(full_dir):
+    """Browse mode: show ALL non-hidden folders and files inside full_dir."""
     out = []
-    for d, dirs, files in os.walk(ROOT):
+    try:
+        entries = list(os.scandir(full_dir))
+    except OSError:
+        return out
+    for e in entries:
+        if e.name.startswith("."):
+            continue
+        full = os.path.realpath(e.path)
+        if full != ROOT and not full.startswith(ROOT + os.sep):
+            continue
+        try:
+            st = os.stat(full)
+            is_dir = os.path.isdir(full)
+        except OSError:
+            continue
+        cnt = None
+        if is_dir:
+            try:
+                cnt = sum(1 for c in os.scandir(full) if not c.name.startswith("."))
+            except OSError:
+                cnt = 0
+        out.append(make_entry(full, e.name, is_dir, st, items_count=cnt))
+    return out
+
+
+def scan_filtered(tab):
+    """Virtual extension filters across ROOT (or Downloads folder)."""
+    out = []
+    start_dir = ROOT
+    if tab == "downloads":
+        dl = find_bookmark_dir("Download")
+        if dl:
+            start_dir = os.path.join(ROOT, dl)
+        else:
+            return out
+
+    ext_set = None
+    if tab == "videos":
+        ext_set = VIDEO_EXTS
+    elif tab == "audio":
+        ext_set = AUDIO_EXTS
+    elif tab == "images":
+        ext_set = IMAGE_EXTS
+
+    for d, dirs, files in os.walk(start_dir):
         dirs[:] = [x for x in dirs if not x.startswith(".")]
         for f in files:
-            if f.startswith(".") or not is_video(f):
+            if f.startswith("."):
                 continue
-            p = os.path.join(d, f)
+            if ext_set is not None and file_ext(f) not in ext_set:
+                continue
+            p = os.path.realpath(os.path.join(d, f))
+            if not p.startswith(ROOT + os.sep):
+                continue
             try:
                 st = os.stat(p)
             except OSError:
                 continue
-            out.append({
-                "path": os.path.relpath(p, ROOT).replace(os.sep, "/"),
-                "size": st.st_size,
-                "mtime": st.st_mtime,
-            })
+            out.append(make_entry(p, f, False, st))
     return out
+
+
+def compute_counts():
+    counts = {"videos": 0, "images": 0, "audio": 0, "downloads": 0}
+    dl_dir = find_bookmark_dir("Download")
+    dl_prefix = (dl_dir + "/") if dl_dir else None
+    for d, dirs, files in os.walk(ROOT):
+        dirs[:] = [x for x in dirs if not x.startswith(".")]
+        rel_d = os.path.relpath(d, ROOT).replace(os.sep, "/")
+        in_dl = bool(dl_dir and (rel_d == dl_dir or rel_d.startswith(dl_prefix)))
+        for f in files:
+            if f.startswith("."):
+                continue
+            ext = file_ext(f)
+            if ext in VIDEO_EXTS:
+                counts["videos"] += 1
+            elif ext in IMAGE_EXTS:
+                counts["images"] += 1
+            elif ext in AUDIO_EXTS:
+                counts["audio"] += 1
+            if in_dl:
+                counts["downloads"] += 1
+    return counts
+
+
+def safe_upload_name(raw_name):
+    base = os.path.basename((raw_name or "").replace("\\", "/")).strip()
+    if not base or base in (".", "..") or base.startswith(".") or "\x00" in base:
+        return None
+    return base
+
+
+def unique_target_path(directory, filename):
+    target = os.path.join(directory, filename)
+    if not os.path.exists(target):
+        return target, filename
+    stem, ext = os.path.splitext(filename)
+    for n in range(1, 10000):
+        cand_name = f"{stem} ({n}){ext}"
+        cand = os.path.join(directory, cand_name)
+        if not os.path.exists(cand):
+            return cand, cand_name
+    return None, None
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -876,13 +2611,17 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
+        if not (extra_headers and "Cache-Control" in extra_headers):
+            self.send_header("Cache-Control", "no-store")
         if extra_headers:
             for k, v in extra_headers.items():
                 self.send_header(k, v)
         self.end_headers()
         if not getattr(self, "_head_only", False):
             self.wfile.write(data)
+
+    def send_json(self, obj, status=200):
+        self.send_bytes(json.dumps(obj).encode("utf-8"), "application/json", status=status)
 
     def send_redirect(self, location, status=302, extra_headers=None):
         self.send_response(status)
@@ -900,11 +2639,10 @@ class Handler(BaseHTTPRequestHandler):
         self.send_bytes(html.encode("utf-8"), "text/html; charset=utf-8", status=status)
 
     def send_unauth(self):
-        self.send_bytes(
-            json.dumps({"error": "Authentication required"}).encode("utf-8"),
-            "application/json",
-            status=401,
-        )
+        self.send_json({"error": "Authentication required"}, status=401)
+
+    def send_forbidden(self):
+        self.send_json({"error": "Forbidden"}, status=403)
 
     def do_HEAD(self):
         self._head_only = True
@@ -914,7 +2652,9 @@ class Handler(BaseHTTPRequestHandler):
             self._head_only = False
 
     def do_GET(self):
-        path = unquote(self.path.split("?", 1)[0])
+        parsed = urlparse(self.path)
+        path = unquote(parsed.path)
+        qs = parse_qs(parsed.query, keep_blank_values=True)
         try:
             if PASSWORD is not None and path == "/login":
                 if self.is_authed():
@@ -928,8 +2668,38 @@ class Handler(BaseHTTPRequestHandler):
 
             if path == "/":
                 return self.send_bytes(PAGE.encode("utf-8"), "text/html; charset=utf-8")
+
+            if path == "/api/info":
+                bookmarks = []
+                for bm in BOOKMARK_NAMES:
+                    found = find_bookmark_dir(bm)
+                    bookmarks.append({"name": bm, "path": found or bm, "exists": bool(found)})
+                return self.send_json({
+                    "root_id": ROOT_ID,
+                    "root_name": os.path.basename(ROOT) or ROOT,
+                    "has_ffmpeg": bool(FFMPEG_BIN),
+                    "bookmarks": bookmarks,
+                    "counts": compute_counts(),
+                })
+
+            if path == "/api/browse":
+                rel = (qs.get("path") or [""])[0]
+                ok, full = resolve_safe(rel)
+                if not ok:
+                    return self.send_forbidden()
+                if not os.path.isdir(full):
+                    return self.send_json({"error": "Folder not found"}, status=404)
+                return self.send_json({"path": rel.strip("/"), "items": browse_dir(full)})
+
+            if path == "/api/files":
+                tab = (qs.get("tab") or ["videos"])[0].lower()
+                if tab not in ("videos", "images", "audio", "downloads"):
+                    return self.send_json({"error": "Invalid tab"}, status=400)
+                return self.send_json({"tab": tab, "items": scan_filtered(tab)})
+
             if path == "/api/videos":
-                return self.send_bytes(json.dumps(scan()).encode("utf-8"), "application/json")
+                return self.send_json(scan_filtered("videos"))
+
             if path == "/api/progress":
                 with PROGRESS_LOCK:
                     payload = {
@@ -937,17 +2707,55 @@ class Handler(BaseHTTPRequestHandler):
                         "items": load_progress(),
                         "has_file": os.path.isfile(progress_path()),
                     }
-                return self.send_bytes(json.dumps(payload).encode("utf-8"), "application/json")
-            if path.startswith("/v/"):
-                full = os.path.realpath(os.path.join(ROOT, path[3:]))
-                if full.startswith(ROOT + os.sep) and os.path.isfile(full) and is_video(full):
-                    return self.send_file(full)
+                return self.send_json(payload)
+
+            if path == "/api/thumb":
+                rel = (qs.get("path") or [""])[0]
+                ok, full = resolve_safe(rel)
+                if not ok:
+                    return self.send_forbidden()
+                if not os.path.isfile(full):
+                    return self.send_json({"error": "Not found"}, status=404)
+                try:
+                    st = os.stat(full)
+                except OSError:
+                    return self.send_json({"error": "Not found"}, status=404)
+
+                rel_norm = os.path.relpath(full, ROOT).replace(os.sep, "/")
+                cpath = thumb_cache_path(rel_norm, st.st_mtime)
+                if not os.path.isfile(cpath):
+                    generate_thumb_ffmpeg(full, cpath, file_kind(full))
+
+                if os.path.isfile(cpath):
+                    try:
+                        with open(cpath, "rb") as f:
+                            data = f.read()
+                        cc = "private, max-age=86400" if PASSWORD is not None else "public, max-age=86400"
+                        return self.send_bytes(data, "image/jpeg", extra_headers={"Cache-Control": cc})
+                    except OSError:
+                        pass
+                return self.send_json({"cached": False, "fallback": True}, status=404)
+
+            if path.startswith("/f/") or path.startswith("/v/"):
+                rel = path[3:]
+                ok, full = resolve_safe(rel)
+                if not ok:
+                    return self.send_forbidden()
+                if not os.path.isfile(full):
+                    return self.send_error(404)
+                if path.startswith("/v/") and not is_video(full):
+                    return self.send_error(404)
+                as_download = (qs.get("download") or ["0"])[0] == "1"
+                return self.send_file(full, as_download=as_download)
+
             self.send_error(404)
         except (BrokenPipeError, ConnectionResetError):
             pass
 
     def do_POST(self):
-        path = unquote(self.path.split("?", 1)[0])
+        parsed = urlparse(self.path)
+        path = unquote(parsed.path)
+        qs = parse_qs(parsed.query, keep_blank_values=True)
         try:
             if PASSWORD is not None and path == "/login":
                 try:
@@ -976,54 +2784,176 @@ class Handler(BaseHTTPRequestHandler):
                 self.close_connection = True
                 return self.send_unauth()
 
-            if path != "/api/progress":
-                return self.send_error(404)
-            try:
-                length = int(self.headers.get("Content-Length", "0"))
-            except ValueError:
-                return self.send_error(400)
-            if length <= 0 or length > 65536:
-                return self.send_error(400)
+            if path == "/api/progress":
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    return self.send_error(400)
+                if length <= 0 or length > 65536:
+                    return self.send_error(400)
+                try:
+                    data = json.loads(self.rfile.read(length).decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    return self.send_error(400)
 
-            try:
-                data = json.loads(self.rfile.read(length).decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                return self.send_error(400)
+                rel = data.get("path") if isinstance(data, dict) else None
+                if not isinstance(rel, str) or not rel:
+                    return self.send_error(400)
+                ok, full = resolve_safe(rel)
+                if not ok:
+                    return self.send_forbidden()
+                valid_file = os.path.isfile(full) and is_video(full)
 
-            rel = data.get("path") if isinstance(data, dict) else None
-            if not isinstance(rel, str) or not rel or rel.startswith("/"):
-                return self.send_error(400)
+                with PROGRESS_LOCK:
+                    store = load_progress()
+                    if data.get("clear"):
+                        store.pop(rel, None)
+                    else:
+                        if not valid_file:
+                            return self.send_error(400)
+                        try:
+                            pos = max(0.0, float(data.get("time", 0)))
+                            dur = max(0.0, float(data.get("duration", 0)))
+                            upd = int(data.get("updated", time.time()))
+                        except (TypeError, ValueError):
+                            return self.send_error(400)
+                        store[rel] = {
+                            "time": round(pos, 1),
+                            "duration": round(dur, 1),
+                            "watched": bool(data.get("watched", False)),
+                            "updated": upd,
+                        }
+                    saved = save_progress(store)
+                return self.send_json({"ok": True, "saved": saved})
 
-            full = os.path.realpath(os.path.join(ROOT, rel))
-            valid_file = full.startswith(ROOT + os.sep) and os.path.isfile(full) and is_video(full)
+            if path == "/api/thumb":
+                rel = (qs.get("path") or [""])[0]
+                ok, full = resolve_safe(rel)
+                if not ok:
+                    return self.send_forbidden()
+                if not os.path.isfile(full):
+                    return self.send_json({"error": "Not found"}, status=404)
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    return self.send_error(400)
+                if length <= 0 or length > 300000:
+                    return self.send_error(400)
+                blob = self.rfile.read(length)
+                if not blob.startswith(b"\xff\xd8"):
+                    return self.send_error(400)
+                try:
+                    st = os.stat(full)
+                    rel_norm = os.path.relpath(full, ROOT).replace(os.sep, "/")
+                    cpath = thumb_cache_path(rel_norm, st.st_mtime)
+                    os.makedirs(os.path.dirname(cpath), exist_ok=True)
+                    tmp = cpath + f".{os.getpid()}.{threading.get_ident()}.tmp"
+                    with open(tmp, "wb") as f:
+                        f.write(blob)
+                    os.replace(tmp, cpath)
+                    return self.send_json({"ok": True, "cached": True})
+                except OSError:
+                    return self.send_json({"ok": True, "cached": False})
 
-            with PROGRESS_LOCK:
-                store = load_progress()
-                if data.get("clear"):
-                    store.pop(rel, None)
-                else:
-                    if not valid_file:
-                        return self.send_error(400)
+            if path == "/api/upload":
+                rel_dir = (qs.get("dir") or [""])[0]
+                raw_name = (qs.get("name") or [""])[0]
+                ok, target_dir = resolve_safe(rel_dir)
+                if not ok:
+                    return self.send_forbidden()
+                if not os.path.isdir(target_dir):
+                    return self.send_json({"error": "Target folder not found"}, status=404)
+                fname = safe_upload_name(raw_name)
+                if not fname:
+                    return self.send_json({"error": "Invalid filename"}, status=400)
+                try:
+                    length = int(self.headers.get("Content-Length", "-1"))
+                except ValueError:
+                    return self.send_error(400)
+                if length < 0:
+                    return self.send_error(411)
+
+                dst, final_name = unique_target_path(target_dir, fname)
+                if not dst:
+                    return self.send_json({"error": "Cannot allocate filename"}, status=409)
+                tmp = dst + f".{os.getpid()}.{threading.get_ident()}.uploading"
+                try:
+                    left = length
+                    with open(tmp, "wb") as f:
+                        while left > 0:
+                            chunk = self.rfile.read(min(1 << 16, left))
+                            if not chunk:
+                                break
+                            f.write(chunk)
+                            left -= len(chunk)
+                    if left != 0:
+                        raise OSError("Incomplete upload")
+                    os.replace(tmp, dst)
+                except OSError:
                     try:
-                        pos = max(0.0, float(data.get("time", 0)))
-                        dur = max(0.0, float(data.get("duration", 0)))
-                        upd = int(data.get("updated", time.time()))
-                    except (TypeError, ValueError):
-                        return self.send_error(400)
-                    store[rel] = {
-                        "time": round(pos, 1),
-                        "duration": round(dur, 1),
-                        "watched": bool(data.get("watched", False)),
-                        "updated": upd,
-                    }
-                saved = save_progress(store)
+                        if os.path.exists(tmp):
+                            os.remove(tmp)
+                    except OSError:
+                        pass
+                    return self.send_json({"error": "Upload failed"}, status=500)
 
-            self.send_bytes(json.dumps({"ok": True, "saved": saved}).encode("utf-8"), "application/json")
+                rel_out = os.path.relpath(dst, ROOT).replace(os.sep, "/")
+                return self.send_json({"ok": True, "path": rel_out, "name": final_name, "size": length}, status=201)
+
+            if path == "/api/zip":
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    return self.send_error(400)
+                if length <= 0 or length > 262144:
+                    return self.send_error(400)
+                try:
+                    data = json.loads(self.rfile.read(length).decode("utf-8"))
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    return self.send_error(400)
+                paths = data.get("paths") if isinstance(data, dict) else None
+                if not isinstance(paths, list) or not paths:
+                    return self.send_error(400)
+
+                resolved_files = []
+                for p in paths[:500]:
+                    if not isinstance(p, str):
+                        return self.send_error(400)
+                    ok, full = resolve_safe(p)
+                    if not ok:
+                        return self.send_forbidden()
+                    if os.path.isfile(full):
+                        resolved_files.append((full, os.path.relpath(full, ROOT).replace(os.sep, "/")))
+
+                if not resolved_files:
+                    return self.send_json({"error": "No valid files"}, status=404)
+
+                with tempfile.SpooledTemporaryFile(max_size=16 * 1024 * 1024) as spooled:
+                    with zipfile.ZipFile(spooled, "w", compression=zipfile.ZIP_STORED) as zf:
+                        for full, arcname in resolved_files:
+                            zf.write(full, arcname=arcname)
+                    spooled.seek(0, os.SEEK_END)
+                    total = spooled.tell()
+                    spooled.seek(0)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/zip")
+                    self.send_header("Content-Disposition", 'attachment; filename="files.zip"')
+                    self.send_header("Content-Length", str(total))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    while True:
+                        chunk = spooled.read(1 << 16)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                return
+
+            self.send_error(404)
         except (BrokenPipeError, ConnectionResetError):
             pass
 
-    def send_file(self, path):
-        """Serve a file with Range support so seeking works in the player."""
+    def send_file(self, path, as_download=False):
+        """Serve a file with Range and HEAD support so seeking works in players."""
         size = os.path.getsize(path)
         ctype = mimetypes.guess_type(path)[0] or "application/octet-stream"
         start, end, status = 0, size - 1, 200
@@ -1048,17 +2978,21 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 status = 206
 
-        length = end - start + 1
+        length = max(0, end - start + 1) if size > 0 else 0
         self.send_response(status)
         self.send_header("Content-Type", ctype)
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Content-Length", str(length))
+        if as_download:
+            fname = os.path.basename(path)
+            safe_ascii = re.sub(r'[^\x20-\x7e]', "_", fname).replace('"', "'")
+            self.send_header("Content-Disposition", f"attachment; filename=\"{safe_ascii}\"; filename*=UTF-8''{quote(fname)}")
         if PASSWORD is not None:
             self.send_header("Cache-Control", "private")
         if status == 206:
             self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
         self.end_headers()
-        if getattr(self, "_head_only", False):
+        if getattr(self, "_head_only", False) or length == 0:
             return
 
         with open(path, "rb") as f:
@@ -1085,8 +3019,8 @@ def lan_ip():
 
 def main():
     global ROOT, ROOT_ID, PASSWORD
-    ap = argparse.ArgumentParser(description="Video gallery for any folder")
-    ap.add_argument("folder", nargs="?", default=".", help="folder with videos (default: current)")
+    ap = argparse.ArgumentParser(description="Local file server & media browser for any folder")
+    ap.add_argument("folder", nargs="?", default=".", help="root folder to serve (default: current)")
     ap.add_argument("-p", "--port", type=int, default=8000)
     ap.add_argument("--lan", action="store_true", help="let other devices on your network open it")
     ap.add_argument("--open", action="store_true", help="open the browser automatically (desktop only)")
@@ -1128,7 +3062,7 @@ def main():
     if server is None:
         raise SystemExit("Could not find a free port, try: -p 9000")
 
-    print(f"Serving videos from: {ROOT}")
+    print(f"Serving files from: {ROOT}")
     print(f"Open:  http://localhost:{port}")
     if args.lan:
         ip = lan_ip()
@@ -1138,6 +3072,10 @@ def main():
         print(f"Password: {PASSWORD}")
     elif PASSWORD is not None:
         print("Password protection: enabled")
+    if FFMPEG_BIN:
+        print("Thumbnails: server-side ffmpeg cache enabled (.cache/thumbs)")
+    else:
+        print("Thumbnails: browser fallback + disk cache (.cache/thumbs)")
     print("Press Ctrl+C to stop.")
 
     if args.open:
