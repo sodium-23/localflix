@@ -1,21 +1,26 @@
 # Local File Server & Media Browser
 
-A single-file local file server and media browser for any folder. Drop `gallery.py` anywhere, run it, and browse your videos, images, audio, and general files in the browser. Needs only Python 3 standard library—nothing to install.
+A single-file local file server and media browser for any folder. Drop `gallery.py` anywhere, run it, and browse your videos, images, audio, and general files in the browser. Needs only the Python 3 standard library—nothing to install.
 
 ## Features
 
-* **Sidebar Navigation & Bookmarks**
+* **Pure-Black Theme & Live Blur Toggle**
+  * OLED-friendly pure-black (`#000`) interface with subtle borders
+  * Built-in **Blur** toggle in the top bar (saved in `localStorage`) that enables frosted-glass blur on the sticky header, sort menu, tasks popover, selection bar, mobile drawer, and modal viewer
+* **Sidebar Navigation, Bookmarks & Storage Meter**
   * Collapsible sidebar (slides out as a drawer on mobile)
   * **Quick Access** virtual tabs with live counts: `Home`, `Videos`, `Images`, `Audio`, and `Downloads`
   * **Storage Bookmarks**: `/DCIM`, `/Movies`, `/Recordings`, and `/Download` (auto-detected under the served folder)
-* **File Browsing & Views**
-  * Real folder browsing with clickable **breadcrumbs** (`Home / Folder / Subfolder`)
-  * **Grid View** for media (thumbnails, SVG icons, watch progress bar, hover/select checkboxes) and **List View** for general files (type, size, modified date, quick actions)
-  * Search box and sorting (`Newest`, `Oldest`, `Name`, `Largest`, `Smallest`)
+  * Live **free / total disk space** readout in the sidebar footer
+* **Folder-Grouped Media & Fast Navigation**
+  * **Videos**, **Images**, and **Audio** tabs group files by folder (showing item count, total size, and path), with a **Folders / All** toggle to switch to a flat view anytime
+  * Real folder browsing with clickable **breadcrumbs** (`Home / Folder / Subfolder`), a `..` **Back** tile, and `Backspace` keyboard shortcut
+  * Compact **Grid View** with crisp folder and file icons (`APK`, `PDF`, `ZIP`, `DOC`, `CODE`, `Audio`) plus 16:9 media cards, and a **List View** with type, size, modified date, and quick actions
+  * Live filter box and custom **Sort** menu (`Name A–Z`, `Name Z–A`, `Size Larger`, `Size Smaller`, `Date Newer`, `Date Older`)
 * **Media Playback & Watch History**
   * Unified preview modal for videos, images, and audio (plus new-tab viewing for PDFs/text/code and direct download for binaries)
   * Resume where you stopped, "watched" marks, and a **Continue watching** row
-  * HTTP `Range` and `HEAD` support for smooth seeking and streaming in external LAN players (such as `mpv` or REX Player)
+  * HTTP `Range` and `HEAD` support for smooth seeking and streaming in external LAN players (such as `mpv`, VLC, or REX Player)
 * **Uploads, Bulk ZIP & Tasks**
   * Multi-file **Upload** button and drag-and-drop support with automatic duplicate renaming (`file (1).ext`)
   * **Select Mode** with bulk **Download ZIP** and bulk **Mark Watched**
@@ -23,10 +28,6 @@ A single-file local file server and media browser for any folder. Drop `gallery.
 * **Thumbnail Cache Pipeline**
   * Disk-cached thumbnails stored in `.cache/thumbs/` keyed by file path and modified time
   * Uses `ffmpeg` automatically if installed; otherwise falls back to browser-side frame capture (with dark-frame skipping) and caches the result to disk
-* **Security & Privacy**
-  * Private by default: binds to `127.0.0.1` so only your own device can access it
-  * **Root Lock**: blocks path traversal (`../`), symlinks outside the served folder, and hidden dot-files/folders with `403 Forbidden`
-  * Optional password protection (`--password` or `GALLERY_PASSWORD`) with `HttpOnly`, `SameSite=Strict` signed session cookies
 
 ## Usage
 
@@ -59,7 +60,16 @@ adb forward tcp:8000 tcp:8000
 
 Open `http://localhost:8000` on the laptop.
 
-**Over Wi-Fi or USB tethering:** start it with `--lan --password` and open the printed address from the other device, for example `http://192.168.x.x:8000`. Because the server uses plain HTTP (not HTTPS), only do this on a network you trust.
+**Over Wi-Fi or USB tethering:** start it with `--lan --password` and open the printed address from the other device, for example `http://192.168.x.x:8000`.
+
+## Security
+
+* **Local by default:** It listens only on `127.0.0.1` (your own device) unless you pass `--lan`.
+* **LAN exposure:** `--lan` makes the server reachable by everyone on the same network.
+* **Uploads without a password:** Without `--password` (or `GALLERY_PASSWORD`), anyone on that network can browse, download, and **upload** files. A startup warning is printed whenever `--lan` is used without a password.
+* **Plain HTTP:** Traffic is not encrypted with HTTPS, so only use `--lan` on networks you trust.
+* **External players & cookies:** Password protection uses an `HttpOnly`, `SameSite=Strict` session cookie, so external players like `mpv` and VLC cannot log in. Use the browser, or run without a password on a trusted private network.
+* **Built-in protections:** Root Lock (`403 Forbidden` on `../`, external symlinks, and hidden dot-files), `X-Content-Type-Options: nosniff`, `Content-Security-Policy: sandbox` on served HTML/SVG/XML files, and a 60-second socket timeout to prevent idle connections from piling up.
 
 ## Supported Media Filters
 
