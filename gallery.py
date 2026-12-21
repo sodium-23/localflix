@@ -2589,6 +2589,7 @@ def unique_target_path(directory, filename):
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 60
 
     def log_message(self, *args):
         pass  # keep the terminal quiet
@@ -2983,6 +2984,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Content-Length", str(length))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if file_ext(path) in (".html", ".htm", ".xhtml", ".svg", ".xml"):
+            self.send_header("Content-Security-Policy", "sandbox")
         if as_download:
             fname = os.path.basename(path)
             safe_ascii = re.sub(r'[^\x20-\x7e]', "_", fname).replace('"', "'")
@@ -3050,6 +3054,10 @@ def main():
         PASSWORD = env_pw
     else:
         PASSWORD = None
+
+    if args.lan and PASSWORD is None:
+        print("WARNING: --lan without a password. Anyone on this network can browse,")
+        print("         download and UPLOAD files. Only use it on a network you trust.")
 
     host = "0.0.0.0" if args.lan else "127.0.0.1"
     server = None
