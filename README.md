@@ -1,7 +1,9 @@
 # Local File Server & Media Browser
 
 A single-file local file server and media browser for any folder. Drop `gallery.py` anywhere, run it, and browse your videos, images, audio, and general files in the browser. Needs only the Python 3 standard library—nothing to install.
+
 ![LocalFlix showcase](docs/showcase.png)
+
 ## Features
 
 * **Pure-Black Theme & Live Blur Toggle**
@@ -16,18 +18,21 @@ A single-file local file server and media browser for any folder. Drop `gallery.
   * **Videos**, **Images**, and **Audio** tabs group files by folder (showing item count, total size, and path), with a **Folders / All** toggle to switch to a flat view anytime
   * Real folder browsing with clickable **breadcrumbs** (`Home / Folder / Subfolder`), a `..` **Back** tile, and `Backspace` keyboard shortcut
   * Compact **Grid View** with crisp folder and file icons (`APK`, `PDF`, `ZIP`, `DOC`, `CODE`, `Audio`) plus 16:9 media cards, and a **List View** with type, size, modified date, and quick actions
-  * Live filter box and custom **Sort** menu (`Name A–Z`, `Name Z–A`, `Size Larger`, `Size Smaller`, `Date Newer`, `Date Older`)
-* **Media Playback & Watch History**
+  * Live filter box, custom **Sort** menu (`Name A–Z`, `Name Z–A`, `Size Larger`, `Size Smaller`, `Date Newer`, `Date Older`), 15-second scan/count caching, and a top-bar **Refresh** button for files added outside the browser
+* **Media Playback, Subtitles & Watch History**
   * Unified preview modal for videos, images, and audio (plus new-tab viewing for PDFs/text/code and direct download for binaries)
+  * Automatic sidecar `.srt` and `.vtt` subtitle detection in the browser player (`.srt` converted to WebVTT on the fly with a `CC` indicator)
   * Resume where you stopped, "watched" marks, and a **Continue watching** row
-  * HTTP `Range` and `HEAD` support for smooth seeking and streaming in external LAN players (such as `mpv`, VLC, or REX Player)
+  * Fast zero-copy streaming (`os.sendfile`, `TCP_NODELAY`, no mid-stream timeout) with full HTTP `Range` and `HEAD` support for smooth seeking in external players (`Just Player`, `VLC`, `mpv`)
+  * **Copy link** button in Grid cards, file tiles, List view, and the media modal—complete with per-file signed stream tokens when `--password` is enabled
 * **Uploads, Bulk ZIP & Tasks**
   * Multi-file **Upload** button and drag-and-drop support with automatic duplicate renaming (`file (1).ext`)
   * **Select Mode** with bulk **Download ZIP** and bulk **Mark Watched**
   * Live **Queue/Tasks** badge and popover tracking upload progress and thumbnail generation
-* **Thumbnail Cache Pipeline**
+* **Thumbnail & Duration Pipeline**
   * Disk-cached thumbnails stored in `.cache/thumbs/` keyed by file path and modified time
-  * Uses `ffmpeg` automatically if installed; otherwise falls back to browser-side frame capture (with dark-frame skipping) and caches the result to disk
+  * Uses `ffmpeg` (with the `thumbnail=48` filter to skip black intro frames) and `ffprobe` (cached in `.cache/durations.json`) automatically when installed, populating video duration badges on cards
+  * Falls back to browser-side frame capture for compatible formats while skipping huge files (> 300 MB) and non-browser containers (`.mkv`, `.avi`, `.ts`, `.m2ts`)
 
 ## Usage
 
@@ -68,19 +73,20 @@ Open `http://localhost:8000` on the laptop.
 * **LAN exposure:** `--lan` makes the server reachable by everyone on the same network.
 * **Uploads without a password:** Without `--password` (or `GALLERY_PASSWORD`), anyone on that network can browse, download, and **upload** files. A startup warning is printed whenever `--lan` is used without a password.
 * **Plain HTTP:** Traffic is not encrypted with HTTPS, so only use `--lan` on networks you trust.
-* **External players & cookies:** Password protection uses an `HttpOnly`, `SameSite=Strict` session cookie, so external players like `mpv` and VLC cannot log in. Use the browser, or run without a password on a trusted private network.
-* **Built-in protections:** Root Lock (`403 Forbidden` on `../`, external symlinks, and hidden dot-files), `X-Content-Type-Options: nosniff`, `Content-Security-Policy: sandbox` on served HTML/SVG/XML files, and a 60-second socket timeout to prevent idle connections from piling up.
+* **External players & signed links:** Web UI login uses an `HttpOnly`, `SameSite=Strict` session cookie. When `--password` is enabled, **Copy link** appends a per-file HMAC-signed `?token=` so external players (`Just Player`, `VLC`, `mpv`) can stream that specific file without logging in. Tokens cannot browse other files or upload, and all copied links automatically invalidate when you restart the server.
+* **Built-in protections:** Root Lock using `os.path.realpath` and `os.path.commonpath` (`403 Forbidden` on `../`, external symlinks, and hidden dot-files—including symlinked Android/Termux roots), `X-Content-Type-Options: nosniff`, `Content-Security-Policy: sandbox` on served HTML/SVG/XML files, and a 60-second idle socket timeout (paused during active file streams).
 
 ## Supported Media Filters
 
-* **Videos:** `.mp4`, `.mkv`, `.webm`, `.mov`, `.avi`
-* **Images:** `.jpg`, `.jpeg`, `.png`, `.webp`, `.gif`
-* **Audio:** `.ogg`, `.mp3`, `.wav`, `.m4a`, `.flac`
+* **Videos:** `.mp4`, `.mkv`, `.webm`, `.mov`, `.avi`, `.m4v`, `.ts`, `.m2ts`
+* **Images:** `.jpg`, `.jpeg`, `.png`, `.webp`, `.gif`, `.avif`, `.bmp`
+* **Audio:** `.ogg`, `.mp3`, `.wav`, `.m4a`, `.flac`, `.opus`, `.aac`
+* **Subtitles (sidecar):** `.vtt`, `.srt` (auto-detected alongside matching videos)
 * **Browse Mode (`Home` & Bookmarks):** Shows all non-hidden folders and files
 
 ## Notes
 
-* **Disk files written:** The script only writes `.gallery_progress.json` (watch history), `.cache/thumbs/` (cached thumbnails), and any files you explicitly upload. If you run it inside a Git repo, add `.gallery_progress.json` and `.cache/` to `.gitignore`.
-* **Optional `ffmpeg`:** Installing `ffmpeg` (e.g., `pkg install ffmpeg` in Termux or `sudo apt install ffmpeg` on Linux) enables fast server-side thumbnail generation.
-* **Sessions:** When password protection is enabled, every page, API call, thumbnail, and file stream requires signing in, and sessions reset whenever you restart the server.
+* **Disk files written:** The script only writes `.gallery_progress.json` (watch history), `.cache/thumbs/` (cached thumbnails), `.cache/durations.json` (cached video durations), and any files you explicitly upload. If you run it inside a Git repo, add `.gallery_progress.json` and `.cache/` to `.gitignore`.
+* **Optional `ffmpeg` / `ffprobe`:** Installing `ffmpeg` (e.g., `pkg install ffmpeg` in Termux or `sudo apt install ffmpeg` on Linux) enables fast server-side thumbnail generation and automatic video duration badges.
+* **Sessions:** When password protection is enabled, every page, API call, thumbnail, and file stream requires either a valid session cookie or a signed per-file stream token, and both reset whenever you restart the server.
 * **Hidden items:** Dot-files and dot-folders (names starting with `.`) are skipped and blocked from being served.
