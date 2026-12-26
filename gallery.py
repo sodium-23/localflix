@@ -34,9 +34,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlparse
 
 # Strict extension filters per tab
-VIDEO_EXTS = (".mp4", ".mkv", ".webm", ".mov", ".avi")
-AUDIO_EXTS = (".ogg", ".mp3", ".wav", ".m4a", ".flac")
-IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif")
+VIDEO_EXTS = (".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".ts", ".m2ts")
+AUDIO_EXTS = (".ogg", ".mp3", ".wav", ".m4a", ".flac", ".opus", ".aac")
+IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif", ".avif", ".bmp")
+SUB_EXTS = (".vtt", ".srt")
 
 ARCHIVE_EXTS = (".zip", ".tar", ".gz", ".bz2", ".xz", ".7z", ".rar")
 DOC_EXTS = (".pdf", ".txt", ".md", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".csv", ".epub")
@@ -44,18 +45,32 @@ CODE_EXTS = (".py", ".js", ".ts", ".html", ".css", ".json", ".xml", ".yaml", ".y
 
 mimetypes.add_type("video/x-matroska", ".mkv")
 mimetypes.add_type("video/mp4", ".m4v")
+mimetypes.add_type("video/mp2t", ".ts")
+mimetypes.add_type("video/mp2t", ".m2ts")
 mimetypes.add_type("image/webp", ".webp")
+mimetypes.add_type("image/avif", ".avif")
 mimetypes.add_type("audio/flac", ".flac")
 mimetypes.add_type("audio/mp4", ".m4a")
+mimetypes.add_type("audio/opus", ".opus")
+mimetypes.add_type("audio/aac", ".aac")
+mimetypes.add_type("text/vtt", ".vtt")
 mimetypes.add_type("application/vnd.android.package-archive", ".apk")
 
-ROOT = os.getcwd()
+ROOT = os.path.realpath(os.getcwd())
 ROOT_ID = hashlib.sha1(ROOT.encode("utf-8", "replace")).hexdigest()[:12]
 PROGRESS_FILE = ".gallery_progress.json"
 PROGRESS_LOCK = threading.Lock()
 THUMB_CACHE_REL = os.path.join(".cache", "thumbs")
+DUR_CACHE_REL = os.path.join(".cache", "durations.json")
+DUR_CACHE_LOCK = threading.Lock()
+DUR_CACHE = {}
+DUR_CACHE_ROOT = None
+SCAN_CACHE_TTL = 15.0
+SCAN_CACHE_LOCK = threading.Lock()
+SCAN_CACHE = {}
 THUMB_SEM = threading.Semaphore(2)
 FFMPEG_BIN = shutil.which("ffmpeg")
+FFPROBE_BIN = shutil.which("ffprobe")
 
 BOOKMARK_NAMES = ("DCIM", "Movies", "Recordings", "Download")
 
@@ -815,6 +830,35 @@ PAGE = r"""<!DOCTYPE html>
   .dismiss-btn:hover { background: rgba(220,38,38,.92); color: #fff; }
   .continue-row .watch-btn { right: 36px; }
 
+  .link-btn {
+    position: absolute;
+    bottom: 7px;
+    left: 7px;
+    width: 26px;
+    height: 26px;
+    border-radius: 7px;
+    background: rgba(0, 0, 0, 0.78);
+    color: #d1d5db;
+    border: 1px solid rgba(255,255,255,.22);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    opacity: 0;
+    transition: opacity .14s, background .14s, color .14s;
+    z-index: 4;
+    padding: 0;
+  }
+  .card:hover .link-btn,
+  .icon-tile:hover .link-btn,
+  .link-btn:focus-visible { opacity: 1; }
+  .link-btn:hover { background: var(--accent); border-color: var(--accent); color: #05080d; }
+  .icon-tile .link-btn { top: 7px; right: 7px; bottom: auto; left: auto; width: 24px; height: 24px; }
+  .sub-badge { color: #86efac; font-size: .78rem; }
+  @media (hover: none) {
+    .card .link-btn { opacity: .82; }
+  }
+
   .meta { padding: 10px 11px; display: flex; flex-direction: column; gap: 6px; flex: 1; }
   .name {
     font-size: .84rem;
@@ -1146,6 +1190,10 @@ PAGE = r"""<!DOCTYPE html>
             </button>
           </div>
 
+          <button class="tool-btn" id="refreshBtn" type="button" title="Refresh folder & counts">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+          </button>
+
           <button class="tool-btn active" id="blurBtn" type="button" title="Toggle frosted glass blur">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2.69l5.66 5.66a8 8 0 1 1-11.31 0z"/></svg>
             <span class="tool-label">Blur</span>
@@ -1228,8 +1276,10 @@ PAGE = r"""<!DOCTYPE html>
       <div class="title" id="title"></div>
       <div class="modal-actions">
         <span class="resume-note" id="resumeNote"></span>
+        <span class="sub-badge" id="subNote"></span>
         <button class="pill-btn" id="restartBtn" type="button">Restart</button>
         <button class="pill-btn" id="watchToggleBtn" type="button">Mark watched</button>
+        <button class="pill-btn" id="modalCopyBtn" type="button">Copy link</button>
         <a class="pill-btn" id="modalDownloadBtn" download>Download</a>
       </div>
     </div>
@@ -1271,8 +1321,48 @@ const tasks = [];
 let taskSeq = 1;
 
 const isMediaTab = () => mode === "videos" || mode === "images" || mode === "audio";
-const fileUrl = (path, dl) => "/f/" + path.split("/").map(encodeURIComponent).join("/") + (dl ? "?download=1" : "");
+const fileUrl = (path, dl, token) => {
+  const base = "/f/" + path.split("/").map(encodeURIComponent).join("/");
+  const params = [];
+  if (dl) params.push("download=1");
+  if (token) params.push("token=" + encodeURIComponent(token));
+  return params.length ? base + "?" + params.join("&") : base;
+};
 const thumbUrl = path => "/api/thumb?path=" + encodeURIComponent(path);
+const subUrl = (path, token) => "/api/sub?path=" + encodeURIComponent(path) + (token ? "&token=" + encodeURIComponent(token) : "");
+const LINK_ICON_SVG = '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>';
+const CLIENT_THUMB_EXTS = new Set([".mp4", ".webm", ".mov", ".m4v"]);
+const CLIENT_THUMB_MAX_BYTES = 300 * 1024 * 1024;
+let currentModalItem = null;
+
+function copyTextFallback(text) {
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.cssText = "position:fixed;left:-9999px;top:0;opacity:0;";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    return ok;
+  } catch (e) {
+    return false;
+  }
+}
+
+function copyItemLink(item) {
+  if (!item || !item.path) return;
+  const fullUrl = location.origin + fileUrl(item.path, false, item.token);
+  const msg = item.token ? "Signed stream link copied" : "Link copied";
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(fullUrl)
+      .then(() => showToast(msg))
+      .catch(() => showToast(copyTextFallback(fullUrl) ? msg : fullUrl));
+  } else {
+    showToast(copyTextFallback(fullUrl) ? msg : fullUrl);
+  }
+}
 
 const SORT_LABELS = {
   name: "Name (A - Z)",
@@ -1659,6 +1749,13 @@ function makeVideoThumbClient(v, img, loader, dur, done) {
   t.src = fileUrl(v.path);
 }
 
+function shouldClientThumbVideo(v) {
+  if (!v || v.type !== "video") return false;
+  if (!CLIENT_THUMB_EXTS.has((v.ext || "").toLowerCase())) return false;
+  if ((v.size || 0) > CLIENT_THUMB_MAX_BYTES) return false;
+  return true;
+}
+
 function loadThumbJob(v, img, loader, dur) {
   return done => {
     const cached = thumbCache.get(v.path);
@@ -1667,17 +1764,31 @@ function loadThumbJob(v, img, loader, dur) {
       done();
       return;
     }
+    const finishVideoFallback = () => {
+      if (shouldClientThumbVideo(v)) {
+        makeVideoThumbClient(v, img, loader, dur, done);
+        return;
+      }
+      const prog = progress[v.path];
+      const entry = { img: "", dur: v.duration || (prog && prog.duration) || 0 };
+      thumbCache.set(v.path, entry);
+      applyThumb(entry, img, loader, dur);
+      done();
+    };
     fetch(thumbUrl(v.path))
       .then(r => {
         if (r.status === 401) { location.href = "/login"; throw new Error("auth"); }
-        if (!r.ok) return null;
-        return r.blob();
+        const hdrDur = parseFloat(r.headers.get("X-Video-Duration") || "0") || 0;
+        if (!r.ok) return { blob: null, dur: hdrDur };
+        return r.blob().then(blob => ({ blob, dur: hdrDur }));
       })
-      .then(blob => {
-        if (blob) {
-          const objUrl = URL.createObjectURL(blob);
+      .then(res => {
+        if (res && res.blob) {
+          const objUrl = URL.createObjectURL(res.blob);
           const prog = progress[v.path];
-          const entry = { img: objUrl, dur: (prog && prog.duration) || 0 };
+          const durVal = res.dur || v.duration || (prog && prog.duration) || 0;
+          if (durVal) v.duration = durVal;
+          const entry = { img: objUrl, dur: durVal };
           thumbCache.set(v.path, entry);
           applyThumb(entry, img, loader, dur);
           done();
@@ -1690,7 +1801,7 @@ function loadThumbJob(v, img, loader, dur) {
           done();
           return;
         }
-        makeVideoThumbClient(v, img, loader, dur, done);
+        finishVideoFallback();
       })
       .catch(() => {
         if (v.type === "image") {
@@ -1699,7 +1810,7 @@ function loadThumbJob(v, img, loader, dur) {
           applyThumb({ img: direct, dur: 0 }, img, loader, dur);
           done();
         } else {
-          makeVideoThumbClient(v, img, loader, dur, done);
+          finishVideoFallback();
         }
       });
   };
@@ -1930,7 +2041,8 @@ function buildIconTile(item, onOpen) {
   const kind = isBack ? "back" : (item.is_dir ? "folder" : item.type);
   tile.innerHTML =
     (!isBack && !item.is_dir
-      ? '<button class="card-check" type="button" title="Select"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><path d="m5 12 5 5L20 7"/></svg></button>'
+      ? '<button class="card-check" type="button" title="Select"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><path d="m5 12 5 5L20 7"/></svg></button>' +
+        '<button class="link-btn" type="button" title="Copy stream link">' + LINK_ICON_SVG + '</button>'
       : '') +
     '<div class="icon-art">' + iconSvg(kind, 50) + '</div>' +
     '<div class="icon-name"></div>' +
@@ -1946,6 +2058,14 @@ function buildIconTile(item, onOpen) {
     checkBtn.addEventListener("click", e => {
       e.stopPropagation();
       toggleSelect(item.path);
+    });
+  }
+
+  const linkBtn = tile.querySelector(".link-btn");
+  if (linkBtn) {
+    linkBtn.addEventListener("click", e => {
+      e.stopPropagation();
+      copyItemLink(item);
     });
   }
 
@@ -1975,6 +2095,7 @@ function buildMediaCard(item, onOpen, isContinueCard) {
       (!isContinueCard
         ? '<button class="card-check" type="button" title="Select"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><path d="m5 12 5 5L20 7"/></svg></button>'
         : '') +
+      '<button class="link-btn" type="button" title="Copy stream link">' + LINK_ICON_SVG + '</button>' +
       (item.type === "video" ? '<button class="watch-btn" type="button"></button>' : '') +
       (isContinueCard ? '<button class="dismiss-btn" type="button" title="Remove from Continue watching">&times;</button>' : '') +
       (item.type === "video" ? '<span class="duration"></span><div class="prog-track"><div class="prog-fill"></div></div>' : '') +
@@ -2005,6 +2126,14 @@ function buildMediaCard(item, onOpen, isContinueCard) {
     checkBtn.addEventListener("click", e => {
       e.stopPropagation();
       toggleSelect(item.path);
+    });
+  }
+
+  const linkBtn = card.querySelector(".link-btn");
+  if (linkBtn) {
+    linkBtn.addEventListener("click", e => {
+      e.stopPropagation();
+      copyItemLink(item);
     });
   }
 
@@ -2048,10 +2177,12 @@ function buildMediaCard(item, onOpen, isContinueCard) {
   const loader = card.querySelector(".loader");
   const dur = card.querySelector(".duration");
   if (cached) {
+    if (!cached.dur && item.duration) cached.dur = item.duration;
     applyThumb(cached, img, loader, dur);
   } else {
-    if (dur && entry && entry.duration) {
-      dur.textContent = fmtTime(entry.duration);
+    const knownDur = item.duration || (entry && entry.duration) || 0;
+    if (dur && knownDur) {
+      dur.textContent = fmtTime(knownDur);
       dur.style.display = "block";
     }
     card._start = () => enqueueThumb(loadThumbJob(item, img, loader, dur));
@@ -2164,12 +2295,7 @@ function buildListTable(items, backAction) {
       copyBtn.title = "Copy direct link";
       copyBtn.onclick = e => {
         e.stopPropagation();
-        const fullUrl = location.origin + fileUrl(item.path);
-        if (navigator.clipboard && navigator.clipboard.writeText) {
-          navigator.clipboard.writeText(fullUrl).then(() => showToast("Link copied")).catch(() => showToast(fullUrl));
-        } else {
-          showToast(fullUrl);
-        }
+        copyItemLink(item);
       };
       actCell.appendChild(copyBtn);
 
@@ -2473,11 +2599,17 @@ function saveCurrentProgress(forceEnded, useBeacon) {
   updateModalWatchBtn();
 }
 
+function clearPlayerTracks() {
+  player.querySelectorAll("track").forEach(tr => tr.remove());
+  $("subNote").textContent = "";
+}
+
 function stopMedia() {
   if (currentVideo && playerReady && !player.ended) {
     saveCurrentProgress(false, false);
   }
   player.pause();
+  clearPlayerTracks();
   player.removeAttribute("src");
   player.load();
   player.style.display = "none";
@@ -2491,6 +2623,7 @@ function stopMedia() {
   audioStage.style.display = "none";
 
   currentVideo = null;
+  currentModalItem = null;
   playerReady = false;
   pendingSeek = 0;
 }
@@ -2507,9 +2640,10 @@ function openPreviewIndex(i) {
   stopMedia();
   idx = i;
   const item = previewList[i];
+  currentModalItem = item;
 
   $("title").textContent = item.path;
-  $("modalDownloadBtn").href = fileUrl(item.path, true);
+  $("modalDownloadBtn").href = fileUrl(item.path, true, item.token);
   $("modalDownloadBtn").download = item.name;
   $("prev").style.display = i > 0 ? "flex" : "none";
   $("next").style.display = i < previewList.length - 1 ? "flex" : "none";
@@ -2518,6 +2652,7 @@ function openPreviewIndex(i) {
   $("restartBtn").style.display = isVid ? "" : "none";
   $("watchToggleBtn").style.display = isVid ? "" : "none";
   $("resumeNote").textContent = "";
+  $("subNote").textContent = "";
 
   if (isVid) {
     currentVideo = item;
@@ -2529,6 +2664,24 @@ function openPreviewIndex(i) {
     updateModalWatchBtn();
     player.style.display = "block";
     player.src = fileUrl(item.path);
+
+    const reqPath = item.path;
+    apiFetch("/api/subs?path=" + encodeURIComponent(reqPath))
+      .then(data => {
+        if (!currentVideo || currentVideo.path !== reqPath) return;
+        const subs = (data && data.items) || [];
+        if (!subs.length) return;
+        subs.forEach((s, si) => {
+          const tr = document.createElement("track");
+          tr.kind = "subtitles";
+          tr.label = s.label || "Subtitles";
+          tr.src = subUrl(s.path, s.token);
+          if (si === 0) tr.default = true;
+          player.appendChild(tr);
+        });
+        $("subNote").textContent = subs.length === 1 ? "CC" : ("CC (" + subs.length + ")");
+      })
+      .catch(() => {});
   } else if (item.type === "image") {
     imgViewer.style.display = "block";
     imgViewer.src = fileUrl(item.path);
@@ -2601,6 +2754,7 @@ $("watchToggleBtn").onclick = () => {
   updateModalWatchBtn();
 };
 
+$("modalCopyBtn").onclick = () => copyItemLink(currentModalItem);
 $("close").onclick = closeModal;
 $("prev").onclick = () => openPreviewIndex(idx - 1);
 $("next").onclick = () => openPreviewIndex(idx + 1);
@@ -2705,6 +2859,24 @@ document.querySelectorAll(".nav-item[data-tab]").forEach(btn => {
 
 $("gridBtn").onclick = () => setViewMode("grid", true);
 $("listBtn").onclick = () => setViewMode("list", true);
+$("refreshBtn").onclick = () => {
+  apiFetch("/api/info?refresh=1").then(info => {
+    serverInfo = info;
+    renderSidebar();
+  }).catch(() => {});
+  if (mode === "browse") {
+    navigateBrowse(currentDir);
+  } else {
+    const keepFolder = mediaFolder;
+    apiFetch("/api/files?tab=" + encodeURIComponent(mode) + "&refresh=1").then(data => {
+      rawItems = data.items || [];
+      if (mode === "videos") allVideos = rawItems.slice();
+      mediaFolder = keepFolder;
+      renderCurrentView();
+      showToast("Refreshed");
+    }).catch(() => {});
+  }
+};
 $("blurBtn").onclick = () => {
   const next = !document.body.classList.contains("blur-on");
   applyBlurState(next);
@@ -2918,6 +3090,13 @@ def file_kind(name):
     return "file"
 
 
+def inside_root(path):
+    try:
+        return os.path.commonpath([ROOT, path]) == ROOT
+    except ValueError:
+        return False
+
+
 def resolve_safe(rel_path):
     """
     Root Lock (Security):
@@ -2934,7 +3113,7 @@ def resolve_safe(rel_path):
             return False, None
     candidate = os.path.join(ROOT, *parts) if parts else ROOT
     resolved = os.path.realpath(candidate)
-    if resolved != ROOT and not resolved.startswith(ROOT + os.sep):
+    if not inside_root(resolved):
         return False, None
     return True, resolved
 
@@ -2964,6 +3143,17 @@ def verify_session_token(token):
         return False
     expected = hmac.new(SESSION_KEY, nonce.encode("utf-8"), hashlib.sha256).hexdigest()
     return hmac.compare_digest(sig.encode("utf-8"), expected.encode("utf-8"))
+
+
+def make_file_token(rel_path):
+    return hmac.new(SESSION_KEY, ("file:" + rel_path).encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+
+
+def verify_file_token(rel_path, token):
+    if not token or not isinstance(token, str):
+        return False
+    expected = make_file_token(rel_path)
+    return hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8"))
 
 
 def progress_path():
@@ -2996,13 +3186,87 @@ def save_progress(data):
         return False
 
 
+def _ensure_dur_cache_loaded():
+    global DUR_CACHE, DUR_CACHE_ROOT
+    if DUR_CACHE_ROOT == ROOT:
+        return
+    DUR_CACHE_ROOT = ROOT
+    DUR_CACHE = {}
+    target = os.path.join(ROOT, DUR_CACHE_REL)
+    try:
+        with open(target, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if isinstance(data, dict):
+            DUR_CACHE = data
+    except (OSError, json.JSONDecodeError):
+        pass
+
+
+def _save_dur_cache():
+    target = os.path.join(ROOT, DUR_CACHE_REL)
+    tmp = target + f".{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(DUR_CACHE, f, separators=(",", ":"))
+        os.replace(tmp, target)
+    except OSError:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+
+
+def get_cached_duration(rel_path, mtime):
+    key = f"{rel_path}:{mtime}"
+    with DUR_CACHE_LOCK:
+        _ensure_dur_cache_loaded()
+        val = DUR_CACHE.get(key)
+    return val if isinstance(val, (int, float)) and val > 0 else None
+
+
+def probe_video_duration(src_path, rel_path, mtime):
+    cached = get_cached_duration(rel_path, mtime)
+    if cached is not None:
+        return cached
+    if not FFPROBE_BIN:
+        return None
+    try:
+        res = subprocess.run(
+            [
+                FFPROBE_BIN,
+                "-v", "error",
+                "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1",
+                src_path,
+            ],
+            capture_output=True,
+            text=True,
+            timeout=8,
+        )
+        if res.returncode == 0:
+            val = float((res.stdout or "").strip())
+            if val > 0 and val < 86400 * 7:
+                dur = round(val, 1)
+                key = f"{rel_path}:{mtime}"
+                with DUR_CACHE_LOCK:
+                    _ensure_dur_cache_loaded()
+                    DUR_CACHE[key] = dur
+                    _save_dur_cache()
+                return dur
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
 def thumb_cache_path(rel_path, mtime):
     raw_key = f"{rel_path}:{mtime}"
     cache_key = hashlib.sha256(raw_key.encode("utf-8", "replace")).hexdigest()[:24]
     return os.path.join(ROOT, THUMB_CACHE_REL, cache_key + ".jpg")
 
 
-def generate_thumb_ffmpeg(src_path, dst_path, kind):
+def generate_thumb_ffmpeg(src_path, dst_path, kind, duration=None):
     """Generate a JPEG thumbnail into .cache/thumbs/<key>.jpg if ffmpeg is installed."""
     if not FFMPEG_BIN:
         return False
@@ -3015,9 +3279,13 @@ def generate_thumb_ffmpeg(src_path, dst_path, kind):
     tmp = dst_path + f".{os.getpid()}.{threading.get_ident()}.tmp.jpg"
     commands = []
     if kind == "video":
+        seek_sec = 5
+        if duration and duration > 1:
+            seek_sec = min(15, max(1, int(duration * 0.12)))
         commands = [
-            [FFMPEG_BIN, "-y", "-v", "error", "-ss", "5", "-i", src_path, "-vframes", "1", "-vf", "scale=320:-2", "-q:v", "5", tmp],
+            [FFMPEG_BIN, "-y", "-v", "error", "-ss", str(seek_sec), "-i", src_path, "-vframes", "1", "-vf", "thumbnail=48,scale=320:-2", "-q:v", "5", tmp],
             [FFMPEG_BIN, "-y", "-v", "error", "-ss", "0.5", "-i", src_path, "-vframes", "1", "-vf", "scale=320:-2", "-q:v", "5", tmp],
+            [FFMPEG_BIN, "-y", "-v", "error", "-i", src_path, "-vframes", "1", "-vf", "scale=320:-2", "-q:v", "5", tmp],
         ]
     elif kind == "image":
         commands = [
@@ -3044,6 +3312,62 @@ def generate_thumb_ffmpeg(src_path, dst_path, kind):
             except OSError:
                 pass
     return False
+
+
+def find_subtitles(video_full_path):
+    """Find matching sidecar .vtt or .srt subtitle files in the same folder."""
+    parent = os.path.dirname(video_full_path)
+    stem = os.path.splitext(os.path.basename(video_full_path))[0].lower()
+    if not stem:
+        return []
+    found = []
+    try:
+        entries = list(os.scandir(parent))
+    except OSError:
+        return []
+    for e in entries:
+        if e.name.startswith("."):
+            continue
+        ext = file_ext(e.name)
+        if ext not in SUB_EXTS:
+            continue
+        sub_stem = os.path.splitext(e.name)[0]
+        sub_low = sub_stem.lower()
+        if sub_low != stem and not sub_low.startswith(stem + "."):
+            continue
+        full = os.path.realpath(e.path)
+        if not inside_root(full) or not os.path.isfile(full):
+            continue
+        rel = os.path.relpath(full, ROOT).replace(os.sep, "/")
+        suffix = sub_stem[len(stem):].lstrip(".").strip()
+        label = suffix if suffix else "Subtitles"
+        item = {
+            "path": rel,
+            "label": label,
+            "ext": ext,
+        }
+        if PASSWORD is not None:
+            item["token"] = make_file_token(rel)
+        found.append((0 if sub_low == stem else 1, 0 if ext == ".vtt" else 1, label.lower(), item))
+    found.sort(key=lambda x: (x[0], x[1], x[2]))
+    return [x[3] for x in found]
+
+
+def srt_to_vtt(raw_bytes):
+    """Convert .srt subtitle bytes to WebVTT bytes on the fly."""
+    try:
+        text = raw_bytes.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = raw_bytes.decode("latin-1", "replace")
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    text = re.sub(r"(\d{1,2}:\d{2}:\d{2}),(\d{3})", r"\1.\2", text)
+    text = re.sub(r"(\d{1,2}:\d{2}),(\d{3})", r"\1.\2", text)
+    return ("WEBVTT\n\n" + text.lstrip()).encode("utf-8")
+
+
+def invalidate_scan_cache():
+    with SCAN_CACHE_LOCK:
+        SCAN_CACHE.clear()
 
 
 def find_bookmark_dir(name):
@@ -3087,15 +3411,23 @@ def make_entry(full_path, name, is_dir, st, items_count=None):
             "mtime": st.st_mtime,
             "items_count": items_count,
         }
-    return {
+    kind = file_kind(name)
+    entry = {
         "name": name,
         "path": rel,
         "is_dir": False,
-        "type": file_kind(name),
+        "type": kind,
         "ext": file_ext(name),
         "size": st.st_size,
         "mtime": st.st_mtime,
     }
+    if kind == "video":
+        dur = get_cached_duration(rel, st.st_mtime)
+        if dur is not None:
+            entry["duration"] = dur
+    if PASSWORD is not None:
+        entry["token"] = make_file_token(rel)
+    return entry
 
 
 def browse_dir(full_dir):
@@ -3109,7 +3441,7 @@ def browse_dir(full_dir):
         if e.name.startswith("."):
             continue
         full = os.path.realpath(e.path)
-        if full != ROOT and not full.startswith(ROOT + os.sep):
+        if not inside_root(full):
             continue
         try:
             st = os.stat(full)
@@ -3126,8 +3458,16 @@ def browse_dir(full_dir):
     return out
 
 
-def scan_filtered(tab):
-    """Virtual extension filters across ROOT (or Downloads folder)."""
+def scan_filtered(tab, force_refresh=False):
+    """Virtual extension filters across ROOT (or Downloads folder), with short TTL cache."""
+    cache_key = (ROOT, PASSWORD is not None, "tab", tab)
+    now = time.monotonic()
+    if not force_refresh:
+        with SCAN_CACHE_LOCK:
+            hit = SCAN_CACHE.get(cache_key)
+            if hit and now - hit[0] < SCAN_CACHE_TTL:
+                return hit[1]
+
     out = []
     start_dir = ROOT
     if tab == "downloads":
@@ -3135,6 +3475,8 @@ def scan_filtered(tab):
         if dl:
             start_dir = os.path.join(ROOT, dl)
         else:
+            with SCAN_CACHE_LOCK:
+                SCAN_CACHE[cache_key] = (now, out)
             return out
 
     ext_set = None
@@ -3153,17 +3495,28 @@ def scan_filtered(tab):
             if ext_set is not None and file_ext(f) not in ext_set:
                 continue
             p = os.path.realpath(os.path.join(d, f))
-            if not p.startswith(ROOT + os.sep):
+            if not inside_root(p):
                 continue
             try:
                 st = os.stat(p)
             except OSError:
                 continue
             out.append(make_entry(p, f, False, st))
+
+    with SCAN_CACHE_LOCK:
+        SCAN_CACHE[cache_key] = (time.monotonic(), out)
     return out
 
 
-def compute_counts():
+def compute_counts(force_refresh=False):
+    cache_key = (ROOT, "counts")
+    now = time.monotonic()
+    if not force_refresh:
+        with SCAN_CACHE_LOCK:
+            hit = SCAN_CACHE.get(cache_key)
+            if hit and now - hit[0] < SCAN_CACHE_TTL:
+                return dict(hit[1])
+
     counts = {"videos": 0, "images": 0, "audio": 0, "downloads": 0}
     dl_dir = find_bookmark_dir("Download")
     dl_prefix = (dl_dir + "/") if dl_dir else None
@@ -3183,6 +3536,9 @@ def compute_counts():
                 counts["audio"] += 1
             if in_dl:
                 counts["downloads"] += 1
+
+    with SCAN_CACHE_LOCK:
+        SCAN_CACHE[cache_key] = (time.monotonic(), dict(counts))
     return counts
 
 
@@ -3209,6 +3565,7 @@ def unique_target_path(directory, filename):
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = 60
+    disable_nagle_algorithm = True
 
     def log_message(self, *args):
         pass  # keep the terminal quiet
@@ -3281,13 +3638,31 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_redirect("/", status=302)
                 return self.send_login()
 
-            if not self.is_authed():
+            authed = self.is_authed()
+            token = (qs.get("token") or [""])[0]
+
+            if not authed:
                 if path == "/":
                     return self.send_redirect("/login", status=302)
-                return self.send_unauth()
+                if path.startswith("/f/") or path.startswith("/v/"):
+                    ok_t, full_t = resolve_safe(path[3:])
+                    if ok_t and full_t:
+                        rel_norm_t = os.path.relpath(full_t, ROOT).replace(os.sep, "/")
+                        if verify_file_token(rel_norm_t, token):
+                            authed = True
+                elif path == "/api/sub":
+                    ok_t, full_t = resolve_safe((qs.get("path") or [""])[0])
+                    if ok_t and full_t:
+                        rel_norm_t = os.path.relpath(full_t, ROOT).replace(os.sep, "/")
+                        if verify_file_token(rel_norm_t, token):
+                            authed = True
+                if not authed:
+                    return self.send_unauth()
 
             if path == "/":
                 return self.send_bytes(PAGE.encode("utf-8"), "text/html; charset=utf-8")
+
+            force_refresh = (qs.get("refresh") or ["0"])[0] == "1"
 
             if path == "/api/info":
                 bookmarks = []
@@ -3299,7 +3674,7 @@ class Handler(BaseHTTPRequestHandler):
                     "root_name": os.path.basename(ROOT) or ROOT,
                     "has_ffmpeg": bool(FFMPEG_BIN),
                     "bookmarks": bookmarks,
-                    "counts": compute_counts(),
+                    "counts": compute_counts(force_refresh=force_refresh),
                     "disk": get_disk_info(),
                 })
 
@@ -3316,10 +3691,10 @@ class Handler(BaseHTTPRequestHandler):
                 tab = (qs.get("tab") or ["videos"])[0].lower()
                 if tab not in ("videos", "images", "audio", "downloads"):
                     return self.send_json({"error": "Invalid tab"}, status=400)
-                return self.send_json({"tab": tab, "items": scan_filtered(tab)})
+                return self.send_json({"tab": tab, "items": scan_filtered(tab, force_refresh=force_refresh)})
 
             if path == "/api/videos":
-                return self.send_json(scan_filtered("videos"))
+                return self.send_json(scan_filtered("videos", force_refresh=force_refresh))
 
             if path == "/api/progress":
                 with PROGRESS_LOCK:
@@ -3329,6 +3704,36 @@ class Handler(BaseHTTPRequestHandler):
                         "has_file": os.path.isfile(progress_path()),
                     }
                 return self.send_json(payload)
+
+            if path == "/api/subs":
+                rel = (qs.get("path") or [""])[0]
+                ok, full = resolve_safe(rel)
+                if not ok:
+                    return self.send_forbidden()
+                if not os.path.isfile(full):
+                    return self.send_json({"items": []})
+                return self.send_json({"items": find_subtitles(full)})
+
+            if path == "/api/sub":
+                rel = (qs.get("path") or [""])[0]
+                ok, full = resolve_safe(rel)
+                if not ok:
+                    return self.send_forbidden()
+                ext = file_ext(full)
+                if ext not in SUB_EXTS or not os.path.isfile(full):
+                    return self.send_error(404)
+                try:
+                    if os.path.getsize(full) > 10 * 1024 * 1024:
+                        return self.send_error(413)
+                    with open(full, "rb") as f:
+                        raw = f.read()
+                except OSError:
+                    return self.send_error(404)
+                vtt_bytes = srt_to_vtt(raw) if ext == ".srt" else raw
+                extra = {"X-Content-Type-Options": "nosniff"}
+                if PASSWORD is not None:
+                    extra["Cache-Control"] = "private"
+                return self.send_bytes(vtt_bytes, "text/vtt; charset=utf-8", extra_headers=extra)
 
             if path == "/api/thumb":
                 rel = (qs.get("path") or [""])[0]
@@ -3343,19 +3748,32 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json({"error": "Not found"}, status=404)
 
                 rel_norm = os.path.relpath(full, ROOT).replace(os.sep, "/")
+                kind = file_kind(full)
+                dur = probe_video_duration(full, rel_norm, st.st_mtime) if kind == "video" else None
                 cpath = thumb_cache_path(rel_norm, st.st_mtime)
                 if not os.path.isfile(cpath):
-                    generate_thumb_ffmpeg(full, cpath, file_kind(full))
+                    generate_thumb_ffmpeg(full, cpath, kind, duration=dur)
 
                 if os.path.isfile(cpath):
                     try:
                         with open(cpath, "rb") as f:
                             data = f.read()
                         cc = "private, max-age=86400" if PASSWORD is not None else "public, max-age=86400"
-                        return self.send_bytes(data, "image/jpeg", extra_headers={"Cache-Control": cc})
+                        extra = {"Cache-Control": cc}
+                        if dur is not None:
+                            extra["X-Video-Duration"] = str(dur)
+                        return self.send_bytes(data, "image/jpeg", extra_headers=extra)
                     except OSError:
                         pass
-                return self.send_json({"cached": False, "fallback": True}, status=404)
+                extra = {}
+                if dur is not None:
+                    extra["X-Video-Duration"] = str(dur)
+                return self.send_bytes(
+                    json.dumps({"cached": False, "fallback": True}).encode("utf-8"),
+                    "application/json",
+                    status=404,
+                    extra_headers=extra,
+                )
 
             if path.startswith("/f/") or path.startswith("/v/"):
                 rel = path[3:]
@@ -3518,6 +3936,7 @@ class Handler(BaseHTTPRequestHandler):
                         pass
                     return self.send_json({"error": "Upload failed"}, status=500)
 
+                invalidate_scan_cache()
                 rel_out = os.path.relpath(dst, ROOT).replace(os.sep, "/")
                 return self.send_json({"ok": True, "path": rel_out, "name": final_name, "size": length}, status=201)
 
@@ -3619,15 +4038,49 @@ class Handler(BaseHTTPRequestHandler):
         if getattr(self, "_head_only", False) or length == 0:
             return
 
-        with open(path, "rb") as f:
-            f.seek(start)
-            left = length
-            while left > 0:
-                chunk = f.read(min(1 << 16, left))
-                if not chunk:
-                    break
-                self.wfile.write(chunk)
-                left -= len(chunk)
+        self.wfile.flush()
+        prev_timeout = self.connection.gettimeout()
+        self.connection.settimeout(None)
+        try:
+            with open(path, "rb") as f:
+                used_sendfile = False
+                if hasattr(os, "sendfile"):
+                    sent_any = False
+                    try:
+                        out_fd = self.connection.fileno()
+                        in_fd = f.fileno()
+                        offset = start
+                        left = length
+                        while left > 0:
+                            try:
+                                sent = os.sendfile(out_fd, in_fd, offset, min(1 << 20, left))
+                            except InterruptedError:
+                                continue
+                            if sent == 0:
+                                break
+                            sent_any = True
+                            offset += sent
+                            left -= sent
+                        used_sendfile = True
+                    except (BrokenPipeError, ConnectionResetError):
+                        raise
+                    except (AttributeError, OSError):
+                        if sent_any:
+                            raise
+                if not used_sendfile:
+                    f.seek(start)
+                    left = length
+                    while left > 0:
+                        chunk = f.read(min(1 << 18, left))
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                        left -= len(chunk)
+        finally:
+            try:
+                self.connection.settimeout(prev_timeout)
+            except OSError:
+                pass
 
 
 def lan_ip():
