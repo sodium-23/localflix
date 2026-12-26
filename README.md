@@ -1,7 +1,7 @@
 # Local File Server & Media Browser
 
 A single-file local file server and media browser for any folder. Drop `gallery.py` anywhere, run it, and browse your videos, images, audio, and general files in the browser. Needs only the Python 3 standard library—nothing to install.
-
+![LocalFlix showcase](docs/showcase.png)
 ## Features
 
 * **Pure-Black Theme & Live Blur Toggle**
