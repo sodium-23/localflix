@@ -15,6 +15,7 @@ Then open the address it prints (usually http://localhost:8000).
 Only needs Python 3 standard library. Optional: ffmpeg for instant server-side thumbnails.
 """
 import argparse
+import errno
 import hashlib
 import hmac
 import json
@@ -62,6 +63,13 @@ ROOT_ID = hashlib.sha1(ROOT.encode("utf-8", "replace")).hexdigest()[:12]
 PROGRESS_FILE = ".gallery_progress.json"
 PROGRESS_LOCK = threading.Lock()
 THUMB_CACHE_REL = os.path.join(".cache", "thumbs")
+UPLOAD_CACHE_REL = os.path.join(".cache", "uploads")
+UPLOAD_CHUNK_MAX = 32 * 1024 * 1024
+UPLOAD_PART_TTL = 24 * 3600
+UPLOAD_CLEAN_INTERVAL = 600.0
+UPLOAD_CLEAN_LAST = None
+UPLOAD_LOCKS_GUARD = threading.Lock()
+UPLOAD_PART_LOCKS = {}
 DUR_CACHE_REL = os.path.join(".cache", "durations.json")
 DUR_CACHE_LOCK = threading.Lock()
 DUR_CACHE = {}
@@ -501,7 +509,10 @@ PAGE = r"""<!DOCTYPE html>
   .task-bar { height: 4px; background: #20242e; border-radius: 99px; overflow: hidden; }
   .task-fill { height: 100%; background: var(--accent); width: 0%; transition: width .15s; }
   .task-fill.done { background: var(--green); }
+  .task-fill.paused { background: #f59e0b; }
   .task-fill.err { background: var(--danger); }
+  .task-foot { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-top: 6px; font-size: .73rem; color: var(--muted); }
+  .task-btns { display: inline-flex; gap: 5px; margin-left: auto; }
 
   /* Selection Bar */
   .select-bar {
@@ -1599,43 +1610,93 @@ const thumbQueue = [];
 let thumbActive = 0;
 
 function renderTasks() {
-  const activeUploads = tasks.filter(t => t.state === "running").length;
+  const pendingUploads = tasks.filter(t => t.state === "running" || t.state === "queued").length;
+  const pausedUploads = tasks.filter(t => t.state === "paused").length;
   const thumbPending = thumbActive + thumbQueue.length;
-  const totalBusy = activeUploads + (thumbPending > 0 ? 1 : 0);
+  const totalBusy = pendingUploads + (thumbPending > 0 ? 1 : 0);
 
   const badge = $("tasksBadge");
-  badge.textContent = activeUploads + thumbPending;
+  badge.textContent = pendingUploads + pausedUploads + thumbPending;
   badge.classList.toggle("busy", totalBusy > 0);
 
   const list = $("tasksList");
-  const rows = [];
+  list.innerHTML = "";
   if (thumbPending > 0) {
-    rows.push(
-      '<div class="task-row">' +
-        '<div class="task-top"><span class="task-name">Generating thumbnails</span><span class="task-status">' + thumbPending + ' queued</span></div>' +
-        '<div class="task-bar"><div class="task-fill" style="width:60%"></div></div>' +
-      '</div>'
-    );
+    const row = document.createElement("div");
+    row.className = "task-row";
+    row.innerHTML =
+      '<div class="task-top"><span class="task-name">Generating thumbnails</span><span class="task-status">' + thumbPending + ' queued</span></div>' +
+      '<div class="task-bar"><div class="task-fill" style="width:60%"></div></div>';
+    list.appendChild(row);
   }
-  tasks.slice().reverse().slice(0, 12).forEach(t => {
-    const cls = t.state === "done" ? "done" : (t.state === "error" ? "err" : "");
-    const statusText = t.state === "done" ? "Done" : (t.state === "error" ? (t.err || "Failed") : Math.round(t.pct) + "%");
-    rows.push(
-      '<div class="task-row">' +
-        '<div class="task-top"><span class="task-name"></span><span class="task-status">' + statusText + '</span></div>' +
-        '<div class="task-bar"><div class="task-fill ' + cls + '" style="width:' + Math.round(t.pct) + '%"></div></div>' +
-      '</div>'
-    );
-  });
-  if (!rows.length) {
+
+  const visible = tasks.slice().reverse().slice(0, 14);
+  if (!visible.length && thumbPending === 0) {
     list.innerHTML = '<div class="task-status">No active tasks</div>';
     return;
   }
-  list.innerHTML = rows.join("");
-  const nameEls = list.querySelectorAll(".task-name");
-  const offset = thumbPending > 0 ? 1 : 0;
-  tasks.slice().reverse().slice(0, 12).forEach((t, i) => {
-    if (nameEls[i + offset]) nameEls[i + offset].textContent = t.name;
+
+  visible.forEach(t => {
+    const row = document.createElement("div");
+    row.className = "task-row";
+    const cls = t.state === "done" ? "done" : (t.state === "paused" ? "paused" : (t.state === "error" ? "err" : ""));
+    let statusText = Math.round(t.pct) + "%";
+    if (t.state === "done") statusText = "Done";
+    else if (t.state === "queued") statusText = "Queued";
+    else if (t.state === "paused") statusText = "Paused · " + Math.round(t.pct) + "%";
+    else if (t.state === "error") statusText = t.err || "Failed";
+    else if (t.note) statusText = t.note;
+
+    const top = document.createElement("div");
+    top.className = "task-top";
+    const nameEl = document.createElement("span");
+    nameEl.className = "task-name";
+    nameEl.textContent = t.name;
+    const stEl = document.createElement("span");
+    stEl.className = "task-status";
+    stEl.textContent = statusText;
+    top.appendChild(nameEl);
+    top.appendChild(stEl);
+    row.appendChild(top);
+
+    const bar = document.createElement("div");
+    bar.className = "task-bar";
+    const fill = document.createElement("div");
+    fill.className = "task-fill" + (cls ? " " + cls : "");
+    fill.style.width = Math.max(0, Math.min(100, Math.round(t.pct))) + "%";
+    bar.appendChild(fill);
+    row.appendChild(bar);
+
+    if (t.state === "paused" || (t.state === "running" && t.cancelFn) || (t.state === "queued" && t.cancelFn)) {
+      const foot = document.createElement("div");
+      foot.className = "task-foot";
+      if (t.err) {
+        const msg = document.createElement("span");
+        msg.textContent = t.err;
+        foot.appendChild(msg);
+      }
+      const btns = document.createElement("span");
+      btns.className = "task-btns";
+      if (t.state === "paused" && t.retryFn) {
+        const rb = document.createElement("button");
+        rb.type = "button";
+        rb.className = "row-act";
+        rb.textContent = "Retry";
+        rb.onclick = e => { e.stopPropagation(); t.retryFn(); };
+        btns.appendChild(rb);
+      }
+      if (t.cancelFn) {
+        const cb = document.createElement("button");
+        cb.type = "button";
+        cb.className = "row-act";
+        cb.textContent = "Cancel";
+        cb.onclick = e => { e.stopPropagation(); t.cancelFn(); };
+        btns.appendChild(cb);
+      }
+      foot.appendChild(btns);
+      row.appendChild(foot);
+    }
+    list.appendChild(row);
   });
 }
 
@@ -2858,7 +2919,228 @@ window.addEventListener("pagehide", () => {
   if (currentVideo && playerReady && !player.ended) saveCurrentProgress(false, true);
 });
 
-/* Upload Pipeline */
+/* Resumable Chunked Upload Pipeline */
+const UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024;
+const UPLOAD_CONCURRENCY = 2;
+const UPLOAD_AUTO_RETRIES = 3;
+const uploadQueue = [];
+let uploadActive = 0;
+let uploadNeedsRefresh = false;
+
+function reloadAfterUploads() {
+  refreshInfo();
+  if (mode === "browse") {
+    navigateBrowse(currentDir);
+  } else {
+    const keepFolder = mediaFolder;
+    apiFetch("/api/files?tab=" + encodeURIComponent(mode) + "&refresh=1").then(data => {
+      rawItems = data.items || [];
+      tabPlaylistToken = data.playlist_token || "";
+      folderPlaylistTokens = data.folder_playlist_tokens || {};
+      if (mode === "videos") allVideos = rawItems.slice();
+      mediaFolder = keepFolder;
+      renderCurrentView();
+    }).catch(() => {});
+  }
+}
+
+function uploadMetaQs(job) {
+  return (
+    "dir=" + encodeURIComponent(job.dir) +
+    "&name=" + encodeURIComponent(job.file.name) +
+    "&total=" + encodeURIComponent(String(job.total)) +
+    "&mtime=" + encodeURIComponent(String(job.mtime))
+  );
+}
+
+function probeUploadOffset(job) {
+  return fetch("/api/upload/status?" + uploadMetaQs(job)).then(r => {
+    if (r.status === 401) { location.href = "/login"; throw Object.assign(new Error("auth"), { fatal: true }); }
+    if (r.status === 403 || r.status === 400 || r.status === 404) {
+      return r.json().catch(() => ({})).then(d => {
+        throw Object.assign(new Error((d && d.error) || ("HTTP " + r.status)), { fatal: true });
+      });
+    }
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    return r.json();
+  });
+}
+
+function sendUploadChunk(job, offset, blob) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    job.xhr = xhr;
+    const qs = uploadMetaQs(job) + "&offset=" + encodeURIComponent(String(offset));
+    xhr.open("POST", "/api/upload?" + qs, true);
+    xhr.upload.onprogress = e => {
+      if (job.cancelled) return;
+      if (job.total > 0) {
+        const sent = Math.min(job.total, offset + (e.loaded || 0));
+        job.task.pct = (sent / job.total) * 100;
+        job.task.note = "";
+        renderTasks();
+      }
+    };
+    xhr.onload = () => {
+      job.xhr = null;
+      if (xhr.status === 401) { location.href = "/login"; reject(Object.assign(new Error("auth"), { fatal: true })); return; }
+      let data = {};
+      try { data = JSON.parse(xhr.responseText || "{}"); } catch (e) {}
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve({ ok: true, status: xhr.status, data });
+        return;
+      }
+      if (xhr.status === 409 && typeof data.expected_offset === "number") {
+        resolve({ ok: false, mismatch: true, expected: data.expected_offset });
+        return;
+      }
+      const err = new Error(data.error || ("HTTP " + xhr.status));
+      if (xhr.status === 400 || xhr.status === 403 || xhr.status === 404 || xhr.status === 413) err.fatal = true;
+      reject(err);
+    };
+    xhr.onerror = () => {
+      job.xhr = null;
+      reject(new Error("Network error"));
+    };
+    xhr.onabort = () => {
+      job.xhr = null;
+      reject(Object.assign(new Error("Cancelled"), { cancelled: true }));
+    };
+    xhr.send(blob);
+  });
+}
+
+async function runUploadJob(job) {
+  const { task, file } = job;
+  task.state = "running";
+  task.err = "";
+  task.note = "";
+  renderTasks();
+
+  let attempt = 0;
+  let announcedResume = false;
+
+  while (!job.cancelled) {
+    try {
+      const st = await probeUploadOffset(job);
+      if (job.cancelled) return;
+      let offset = Math.max(0, Math.min(job.total, Number(st.uploaded || 0)));
+      if (offset > 0 && job.total > 0) {
+        task.pct = (offset / job.total) * 100;
+        renderTasks();
+        if (!announcedResume) {
+          announcedResume = true;
+          showToast("Resuming " + file.name + " from " + Math.round(task.pct) + "%");
+        }
+      }
+
+      if (job.total === 0) {
+        const res = await sendUploadChunk(job, 0, file.slice(0, 0));
+        if (!res.ok) throw new Error("Upload failed");
+        task.pct = 100;
+        task.state = "done";
+        task.note = "";
+        task.cancelFn = null;
+        task.retryFn = null;
+        uploadNeedsRefresh = true;
+        renderTasks();
+        return;
+      }
+
+      while (offset < job.total && !job.cancelled) {
+        const end = Math.min(job.total, offset + UPLOAD_CHUNK_BYTES);
+        const res = await sendUploadChunk(job, offset, file.slice(offset, end));
+        if (job.cancelled) return;
+        if (res.mismatch) {
+          offset = Math.max(0, Math.min(job.total, res.expected));
+          task.pct = (offset / job.total) * 100;
+          renderTasks();
+          continue;
+        }
+        attempt = 0;
+        offset = (res.data && typeof res.data.uploaded === "number") ? res.data.uploaded : end;
+        task.pct = Math.min(100, (offset / job.total) * 100);
+        task.note = "";
+        renderTasks();
+        if (res.data && res.data.done) {
+          offset = job.total;
+          break;
+        }
+      }
+
+      if (!job.cancelled) {
+        task.pct = 100;
+        task.state = "done";
+        task.note = "";
+        task.cancelFn = null;
+        task.retryFn = null;
+        uploadNeedsRefresh = true;
+        renderTasks();
+      }
+      return;
+    } catch (err) {
+      if (job.cancelled || (err && err.cancelled)) return;
+      if (err && err.message === "auth") return;
+      if (err && err.fatal) {
+        task.state = "error";
+        task.err = err.message || "Failed";
+        task.note = "";
+        task.cancelFn = null;
+        task.retryFn = null;
+        renderTasks();
+        return;
+      }
+      attempt++;
+      if (attempt <= UPLOAD_AUTO_RETRIES) {
+        const waitMs = attempt === 1 ? 1000 : (attempt === 2 ? 2500 : 5000);
+        task.note = "Retry " + attempt + "/" + UPLOAD_AUTO_RETRIES + "...";
+        renderTasks();
+        await new Promise(r => setTimeout(r, waitMs));
+        continue;
+      }
+      task.state = "paused";
+      task.note = "";
+      task.err = (err && err.message) ? err.message : "Connection lost";
+      renderTasks();
+      return;
+    }
+  }
+}
+
+function pumpUploads() {
+  while (uploadActive < UPLOAD_CONCURRENCY && uploadQueue.length) {
+    const job = uploadQueue.shift();
+    if (job.cancelled) continue;
+    uploadActive++;
+    runUploadJob(job).finally(() => {
+      uploadActive--;
+      if (uploadQueue.length) {
+        pumpUploads();
+      } else if (uploadActive === 0 && uploadNeedsRefresh) {
+        uploadNeedsRefresh = false;
+        reloadAfterUploads();
+      }
+      renderTasks();
+    });
+  }
+}
+
+function cancelUploadJob(job) {
+  job.cancelled = true;
+  if (job.xhr) {
+    try { job.xhr.abort(); } catch (e) {}
+  }
+  const qi = uploadQueue.indexOf(job);
+  if (qi > -1) uploadQueue.splice(qi, 1);
+  job.task.state = "error";
+  job.task.err = "Cancelled";
+  job.task.note = "";
+  job.task.retryFn = null;
+  job.task.cancelFn = null;
+  fetch("/api/upload/cancel?" + uploadMetaQs(job), { method: "POST" }).catch(() => {});
+  renderTasks();
+}
+
 function uploadFiles(fileList) {
   if (serverInfo.upload === false) { showToast("Uploads are disabled"); return; }
   const files = Array.from(fileList || []);
@@ -2866,55 +3148,32 @@ function uploadFiles(fileList) {
   const targetDir = mode === "browse" ? currentDir : (mediaFolder || "");
   $("tasksPopover").classList.add("open");
 
-  let remaining = files.length;
   files.forEach(file => {
-    const task = { id: taskSeq++, name: "Upload: " + file.name, pct: 0, state: "running", err: "" };
+    const task = { id: taskSeq++, name: "Upload: " + file.name, pct: 0, state: "queued", err: "", note: "" };
+    const job = {
+      file,
+      dir: targetDir,
+      total: Number(file.size || 0),
+      mtime: Number(file.lastModified || 0),
+      task,
+      xhr: null,
+      cancelled: false
+    };
+    task.retryFn = () => {
+      if (job.cancelled || task.state === "running" || task.state === "queued") return;
+      task.state = "queued";
+      task.err = "";
+      task.note = "";
+      uploadQueue.push(job);
+      renderTasks();
+      pumpUploads();
+    };
+    task.cancelFn = () => cancelUploadJob(job);
     tasks.push(task);
-    renderTasks();
-
-    const xhr = new XMLHttpRequest();
-    const qs = "dir=" + encodeURIComponent(targetDir) + "&name=" + encodeURIComponent(file.name);
-    xhr.open("POST", "/api/upload?" + qs, true);
-    xhr.upload.onprogress = e => {
-      if (e.lengthComputable) {
-        task.pct = (e.loaded / e.total) * 100;
-        renderTasks();
-      }
-    };
-    xhr.onload = () => {
-      if (xhr.status === 401) { location.href = "/login"; return; }
-      if (xhr.status >= 200 && xhr.status < 300) {
-        task.pct = 100;
-        task.state = "done";
-      } else {
-        task.state = "error";
-        task.err = "HTTP " + xhr.status;
-      }
-      renderTasks();
-      remaining--;
-      if (remaining === 0) {
-        refreshInfo();
-        if (mode === "browse") navigateBrowse(currentDir);
-        else {
-          const keepFolder = mediaFolder;
-          apiFetch("/api/files?tab=" + encodeURIComponent(mode)).then(data => {
-            rawItems = data.items || [];
-            tabPlaylistToken = data.playlist_token || "";
-            folderPlaylistTokens = data.folder_playlist_tokens || {};
-            if (mode === "videos") allVideos = rawItems.slice();
-            mediaFolder = keepFolder;
-            renderCurrentView();
-          }).catch(() => {});
-        }
-      }
-    };
-    xhr.onerror = () => {
-      task.state = "error";
-      task.err = "Network error";
-      renderTasks();
-    };
-    xhr.send(file);
+    uploadQueue.push(job);
   });
+  renderTasks();
+  pumpUploads();
 }
 
 /* Controls & Events */
@@ -3099,7 +3358,7 @@ $("tasksBtn").onclick = e => {
 };
 $("clearTasksBtn").onclick = () => {
   for (let i = tasks.length - 1; i >= 0; i--) {
-    if (tasks[i].state !== "running") tasks.splice(i, 1);
+    if (tasks[i].state === "done" || tasks[i].state === "error") tasks.splice(i, 1);
   }
   renderTasks();
 };
@@ -3703,6 +3962,81 @@ def unique_target_path(directory, filename):
     return None, None
 
 
+def upload_part_key(target_dir, fname, total, mtime_tag):
+    rel_dir = os.path.relpath(target_dir, ROOT).replace(os.sep, "/")
+    if rel_dir == ".":
+        rel_dir = ""
+    raw = f"{rel_dir}|{fname}|{total}|{mtime_tag}"
+    return hashlib.sha256(raw.encode("utf-8", "replace")).hexdigest()[:32]
+
+
+def upload_part_path(part_key):
+    return os.path.join(ROOT, UPLOAD_CACHE_REL, part_key + ".part")
+
+
+def get_upload_part_lock(part_key):
+    with UPLOAD_LOCKS_GUARD:
+        lk = UPLOAD_PART_LOCKS.get(part_key)
+        if lk is None:
+            lk = threading.Lock()
+            UPLOAD_PART_LOCKS[part_key] = lk
+        return lk
+
+
+def release_upload_part_lock(part_key):
+    with UPLOAD_LOCKS_GUARD:
+        lk = UPLOAD_PART_LOCKS.get(part_key)
+        if lk is not None and not lk.locked():
+            UPLOAD_PART_LOCKS.pop(part_key, None)
+
+
+def sweep_stale_upload_parts():
+    global UPLOAD_CLEAN_LAST
+    now_mono = time.monotonic()
+    with UPLOAD_LOCKS_GUARD:
+        if UPLOAD_CLEAN_LAST is not None and now_mono - UPLOAD_CLEAN_LAST < UPLOAD_CLEAN_INTERVAL:
+            return
+        UPLOAD_CLEAN_LAST = now_mono
+    up_dir = os.path.join(ROOT, UPLOAD_CACHE_REL)
+    if not os.path.isdir(up_dir):
+        return
+    cutoff = time.time() - UPLOAD_PART_TTL
+    try:
+        for e in os.scandir(up_dir):
+            if not (e.name.endswith(".part") or e.name.endswith(".tmp")):
+                continue
+            try:
+                if e.is_file() and e.stat().st_mtime < cutoff:
+                    os.remove(e.path)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def finalize_upload_file(src_part, dst_path):
+    try:
+        os.replace(src_part, dst_path)
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+        dst_dir = os.path.dirname(dst_path)
+        hidden_tmp = os.path.join(dst_dir, f".upload.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            shutil.copyfile(src_part, hidden_tmp)
+            os.replace(hidden_tmp, dst_path)
+        finally:
+            try:
+                if os.path.exists(hidden_tmp):
+                    os.remove(hidden_tmp)
+            except OSError:
+                pass
+        try:
+            os.remove(src_part)
+        except OSError:
+            pass
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     timeout = 60
@@ -3904,6 +4238,45 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/videos":
                 return self.send_json(scan_filtered("videos", force_refresh=force_refresh))
 
+            if path == "/api/upload/status":
+                if not UPLOAD_ENABLED:
+                    return self.send_uploads_disabled()
+                rel_dir = (qs.get("dir") or [""])[0]
+                raw_name = (qs.get("name") or [""])[0]
+                ok, target_dir = resolve_safe(rel_dir)
+                if not ok:
+                    return self.send_forbidden()
+                if not os.path.isdir(target_dir):
+                    return self.send_json({"error": "Target folder not found"}, status=404)
+                fname = safe_upload_name(raw_name)
+                if not fname:
+                    return self.send_json({"error": "Invalid filename"}, status=400)
+                try:
+                    total = int((qs.get("total") or ["-1"])[0])
+                except ValueError:
+                    return self.send_json({"error": "Invalid total size"}, status=400)
+                if total < 0:
+                    return self.send_json({"error": "Invalid total size"}, status=400)
+                mtime_tag = (qs.get("mtime") or ["0"])[0][:32]
+                sweep_stale_upload_parts()
+                pkey = upload_part_key(target_dir, fname, total, mtime_tag)
+                ppath = upload_part_path(pkey)
+                uploaded = 0
+                exists = False
+                with get_upload_part_lock(pkey):
+                    if os.path.isfile(ppath):
+                        try:
+                            cur = os.path.getsize(ppath)
+                            if 0 <= cur <= total:
+                                uploaded = cur
+                                exists = cur > 0
+                            else:
+                                os.remove(ppath)
+                        except OSError:
+                            uploaded = 0
+                            exists = False
+                return self.send_json({"exists": exists, "uploaded": uploaded, "total": total})
+
             if path == "/api/progress":
                 with PROGRESS_LOCK:
                     payload = {
@@ -4102,6 +4475,37 @@ class Handler(BaseHTTPRequestHandler):
                 except OSError:
                     return self.send_json({"ok": True, "cached": False})
 
+            if path == "/api/upload/cancel":
+                if not UPLOAD_ENABLED:
+                    return self.send_uploads_disabled()
+                rel_dir = (qs.get("dir") or [""])[0]
+                raw_name = (qs.get("name") or [""])[0]
+                ok, target_dir = resolve_safe(rel_dir)
+                if not ok:
+                    return self.send_forbidden()
+                fname = safe_upload_name(raw_name)
+                if not fname:
+                    return self.send_json({"error": "Invalid filename"}, status=400)
+                try:
+                    total = int((qs.get("total") or ["-1"])[0])
+                except ValueError:
+                    return self.send_json({"error": "Invalid total size"}, status=400)
+                if total < 0:
+                    return self.send_json({"error": "Invalid total size"}, status=400)
+                mtime_tag = (qs.get("mtime") or ["0"])[0][:32]
+                pkey = upload_part_key(target_dir, fname, total, mtime_tag)
+                ppath = upload_part_path(pkey)
+                removed = False
+                with get_upload_part_lock(pkey):
+                    try:
+                        if os.path.isfile(ppath):
+                            os.remove(ppath)
+                            removed = True
+                    except OSError:
+                        pass
+                release_upload_part_lock(pkey)
+                return self.send_json({"ok": True, "removed": removed})
+
             if path == "/api/upload":
                 if not UPLOAD_ENABLED:
                     return self.send_uploads_disabled()
@@ -4122,11 +4526,92 @@ class Handler(BaseHTTPRequestHandler):
                 if length < 0:
                     return self.send_error(411)
 
-                dst, final_name = unique_target_path(target_dir, fname)
-                if not dst:
-                    return self.send_json({"error": "Cannot allocate filename"}, status=409)
-                tmp = dst + f".{os.getpid()}.{threading.get_ident()}.uploading"
+                sweep_stale_upload_parts()
+                is_chunked = ("offset" in qs) or ("total" in qs)
+
+                if is_chunked:
+                    try:
+                        offset = int((qs.get("offset") or ["0"])[0])
+                        total = int((qs.get("total") or ["-1"])[0])
+                    except ValueError:
+                        self.close_connection = True
+                        return self.send_json({"error": "Invalid offset or total"}, status=400)
+                    if offset < 0 or total < 0 or offset + length > total:
+                        self.close_connection = True
+                        return self.send_json({"error": "Invalid upload range"}, status=400)
+                    if length > UPLOAD_CHUNK_MAX:
+                        self.close_connection = True
+                        return self.send_json({"error": "Chunk exceeds 32 MB limit"}, status=413)
+
+                    mtime_tag = (qs.get("mtime") or ["0"])[0][:32]
+                    pkey = upload_part_key(target_dir, fname, total, mtime_tag)
+                    ppath = upload_part_path(pkey)
+
+                    with get_upload_part_lock(pkey):
+                        cur_size = 0
+                        if os.path.isfile(ppath):
+                            try:
+                                cur_size = os.path.getsize(ppath)
+                            except OSError:
+                                cur_size = 0
+                        if offset != cur_size:
+                            self.close_connection = True
+                            return self.send_json(
+                                {"error": "Offset mismatch", "expected_offset": cur_size},
+                                status=409,
+                            )
+
+                        try:
+                            os.makedirs(os.path.dirname(ppath), exist_ok=True)
+                            mode_open = "wb" if offset == 0 else "ab"
+                            left = length
+                            written = 0
+                            with open(ppath, mode_open) as f:
+                                while left > 0:
+                                    chunk = self.rfile.read(min(1 << 16, left))
+                                    if not chunk:
+                                        break
+                                    f.write(chunk)
+                                    written += len(chunk)
+                                    left -= len(chunk)
+                                f.flush()
+                            if left != 0:
+                                self.close_connection = True
+                                return
+                        except (BrokenPipeError, ConnectionResetError):
+                            raise
+                        except OSError:
+                            self.close_connection = True
+                            return self.send_json({"error": "Upload failed"}, status=500)
+
+                        new_size = offset + written
+                        if new_size < total:
+                            return self.send_json(
+                                {"ok": True, "done": False, "uploaded": new_size, "total": total},
+                                status=200,
+                            )
+
+                        dst, final_name = unique_target_path(target_dir, fname)
+                        if not dst:
+                            return self.send_json({"error": "Cannot allocate filename"}, status=409)
+                        try:
+                            finalize_upload_file(ppath, dst)
+                        except OSError:
+                            return self.send_json({"error": "Could not finalize upload"}, status=500)
+
+                    release_upload_part_lock(pkey)
+                    invalidate_scan_cache()
+                    rel_out = os.path.relpath(dst, ROOT).replace(os.sep, "/")
+                    return self.send_json(
+                        {"ok": True, "done": True, "path": rel_out, "name": final_name, "size": total, "uploaded": total},
+                        status=201,
+                    )
+
+                # Single-shot upload fallback (e.g. curl) using hidden temp file inside .cache/uploads/
+                up_dir = os.path.join(ROOT, UPLOAD_CACHE_REL)
+                tmp = os.path.join(up_dir, f"single.{os.getpid()}.{threading.get_ident()}.{secrets.token_hex(6)}.tmp")
                 try:
+                    os.makedirs(up_dir, exist_ok=True)
                     left = length
                     with open(tmp, "wb") as f:
                         while left > 0:
@@ -4137,7 +4622,10 @@ class Handler(BaseHTTPRequestHandler):
                             left -= len(chunk)
                     if left != 0:
                         raise OSError("Incomplete upload")
-                    os.replace(tmp, dst)
+                    dst, final_name = unique_target_path(target_dir, fname)
+                    if not dst:
+                        raise OSError("Cannot allocate filename")
+                    finalize_upload_file(tmp, dst)
                 except OSError:
                     try:
                         if os.path.exists(tmp):
@@ -4148,7 +4636,7 @@ class Handler(BaseHTTPRequestHandler):
 
                 invalidate_scan_cache()
                 rel_out = os.path.relpath(dst, ROOT).replace(os.sep, "/")
-                return self.send_json({"ok": True, "path": rel_out, "name": final_name, "size": length}, status=201)
+                return self.send_json({"ok": True, "done": True, "path": rel_out, "name": final_name, "size": length}, status=201)
 
             if path == "/api/zip":
                 try:
