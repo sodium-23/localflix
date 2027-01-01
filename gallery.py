@@ -9,6 +9,7 @@ Usage:
     python3 gallery.py --lan               # also reachable from other devices on your Wi-Fi
     python3 gallery.py --password          # require a generated random password
     python3 gallery.py --password=secret   # require a specific password (or set GALLERY_PASSWORD)
+    python3 gallery.py --no-upload         # disable file uploads (browse, stream, download only)
 
 Then open the address it prints (usually http://localhost:8000).
 Only needs Python 3 standard library. Optional: ffmpeg for instant server-side thumbnails.
@@ -75,6 +76,7 @@ FFPROBE_BIN = shutil.which("ffprobe")
 BOOKMARK_NAMES = ("DCIM", "Movies", "Recordings", "Download")
 
 PASSWORD = None
+UPLOAD_ENABLED = True
 SESSION_COOKIE = "gallery_session"
 SESSION_KEY = secrets.token_bytes(32)
 LOGIN_LOCK = threading.Lock()
@@ -590,6 +592,29 @@ PAGE = r"""<!DOCTYPE html>
     cursor: pointer;
   }
   .grp-btn.active { background: rgba(255,255,255,.12); color: #fff; font-weight: 600; }
+  .playlist-actions {
+    display: none;
+    align-items: center;
+    gap: 6px;
+  }
+  .playlist-actions.show { display: inline-flex; }
+  .pl-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    background: rgba(255,255,255,.04);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    color: #d1d5db;
+    padding: 4px 9px;
+    font-size: .76rem;
+    font-weight: 500;
+    cursor: pointer;
+    text-decoration: none;
+    white-space: nowrap;
+    transition: background .14s, border-color .14s, color .14s;
+  }
+  .pl-btn:hover { background: rgba(255,255,255,.1); border-color: var(--border-strong); color: #fff; }
 
   .notice {
     background: rgba(78,161,255,.1);
@@ -1244,6 +1269,10 @@ PAGE = r"""<!DOCTYPE html>
               <button class="grp-btn active" id="grpFoldersBtn" type="button">Folders</button>
               <button class="grp-btn" id="grpAllBtn" type="button">All</button>
             </div>
+            <div class="playlist-actions" id="playlistActions">
+              <a class="pl-btn" id="m3uDownloadBtn" download>M3U ↓</a>
+              <button class="pl-btn" id="m3uCopyBtn" type="button">Copy M3U</button>
+            </div>
           </div>
           <span id="thumbEngine"></span>
         </div>
@@ -1293,7 +1322,9 @@ const itemsHost = $("itemsHost"), count = $("count"), modal = $("modal");
 const player = $("player"), imgViewer = $("imgViewer"), audioStage = $("audioStage"), audioPlayer = $("audioPlayer");
 const continueWrap = $("continueWrap"), continueRow = $("continueRow");
 
-let serverInfo = { root_id: "local", root_name: "Home", has_ffmpeg: false, bookmarks: [], counts: {}, disk: null };
+let serverInfo = { root_id: "local", root_name: "Home", has_ffmpeg: false, bookmarks: [], counts: {}, disk: null, upload: true };
+let tabPlaylistToken = "";
+let folderPlaylistTokens = {};
 let mode = "browse"; // "browse" | "videos" | "images" | "audio" | "downloads"
 let currentDir = "";
 let mediaFolder = null; // null = folder list view inside videos/images/audio; string = drilled into folder
@@ -1351,17 +1382,52 @@ function copyTextFallback(text) {
   }
 }
 
+function copyTextWithToast(text, msg) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(text)
+      .then(() => showToast(msg))
+      .catch(() => showToast(copyTextFallback(text) ? msg : text));
+  } else {
+    showToast(copyTextFallback(text) ? msg : text);
+  }
+}
+
 function copyItemLink(item) {
   if (!item || !item.path) return;
   const fullUrl = location.origin + fileUrl(item.path, false, item.token);
   const msg = item.token ? "Signed stream link copied" : "Link copied";
-  if (navigator.clipboard && navigator.clipboard.writeText) {
-    navigator.clipboard.writeText(fullUrl)
-      .then(() => showToast(msg))
-      .catch(() => showToast(copyTextFallback(fullUrl) ? msg : fullUrl));
-  } else {
-    showToast(copyTextFallback(fullUrl) ? msg : fullUrl);
+  copyTextWithToast(fullUrl, msg);
+}
+
+function currentPlaylistUrl(asDownload) {
+  if (mode !== "videos" && mode !== "audio") return "";
+  const scopedDir = (mediaGroupByFolder && mediaFolder !== null) ? mediaFolder : null;
+  const params = ["tab=" + encodeURIComponent(mode)];
+  if (scopedDir !== null) params.push("dir=" + encodeURIComponent(scopedDir));
+  if (sortBy) params.push("sort=" + encodeURIComponent(sortBy));
+  if (asDownload) params.push("download=1");
+  const tok = scopedDir !== null
+    ? (folderPlaylistTokens[scopedDir] || "")
+    : tabPlaylistToken;
+  if (tok) params.push("token=" + encodeURIComponent(tok));
+  return "/api/playlist?" + params.join("&");
+}
+
+function updatePlaylistUI() {
+  const box = $("playlistActions");
+  const eligible = (mode === "videos" || mode === "audio") && rawItems.length > 0;
+  if (!eligible) {
+    box.classList.remove("show");
+    return;
   }
+  const scopedDir = (mediaGroupByFolder && mediaFolder !== null) ? mediaFolder : null;
+  const scopeLabel = scopedDir !== null ? folderLabel(scopedDir) : mode;
+  const dlBtn = $("m3uDownloadBtn");
+  dlBtn.href = currentPlaylistUrl(true);
+  dlBtn.download = scopeLabel.replace(/[^a-zA-Z0-9._-]+/g, "_") + ".m3u";
+  dlBtn.title = "Download M3U playlist for " + scopeLabel;
+  $("m3uCopyBtn").title = "Copy M3U stream link for " + scopeLabel + " (paste in VLC / mpv)";
+  box.classList.add("show");
 }
 
 const SORT_LABELS = {
@@ -1912,7 +1978,11 @@ function getBackAction() {
 
 /* Sidebar & Breadcrumbs */
 function renderSidebar() {
-  $("rootName").textContent = serverInfo.root_name || "Home";
+  const rootLabel = serverInfo.root_name || "Home";
+  const canUpload = serverInfo.upload !== false;
+  $("rootName").textContent = rootLabel + (canUpload ? "" : " · No uploads");
+  $("uploadBtn").style.display = canUpload ? "" : "none";
+  if (!canUpload) $("content").classList.remove("dragover");
   $("thumbEngine").textContent = serverInfo.has_ffmpeg ? "Server thumbnail cache (ffmpeg)" : "Cached browser thumbnails";
 
   if (serverInfo.disk && serverInfo.disk.total > 0) {
@@ -2363,6 +2433,7 @@ function renderCurrentView() {
   grpToggle.classList.toggle("show", inMedia);
   $("grpFoldersBtn").classList.toggle("active", mediaGroupByFolder);
   $("grpAllBtn").classList.toggle("active", !mediaGroupByFolder);
+  updatePlaylistUI();
 
   let working = rawItems;
   if (inMedia && mediaGroupByFolder) {
@@ -2526,9 +2597,13 @@ function navigateTab(tab) {
   renderBreadcrumbs();
   count.textContent = "Scanning...";
 
+  tabPlaylistToken = "";
+  folderPlaylistTokens = {};
   apiFetch("/api/files?tab=" + encodeURIComponent(tab))
     .then(data => {
       rawItems = data.items || [];
+      tabPlaylistToken = data.playlist_token || "";
+      folderPlaylistTokens = data.folder_playlist_tokens || {};
       if (tab === "videos") allVideos = rawItems.slice();
       applySmartDefaultView();
       renderCurrentView();
@@ -2785,6 +2860,7 @@ window.addEventListener("pagehide", () => {
 
 /* Upload Pipeline */
 function uploadFiles(fileList) {
+  if (serverInfo.upload === false) { showToast("Uploads are disabled"); return; }
   const files = Array.from(fileList || []);
   if (!files.length) return;
   const targetDir = mode === "browse" ? currentDir : (mediaFolder || "");
@@ -2823,6 +2899,8 @@ function uploadFiles(fileList) {
           const keepFolder = mediaFolder;
           apiFetch("/api/files?tab=" + encodeURIComponent(mode)).then(data => {
             rawItems = data.items || [];
+            tabPlaylistToken = data.playlist_token || "";
+            folderPlaylistTokens = data.folder_playlist_tokens || {};
             if (mode === "videos") allVideos = rawItems.slice();
             mediaFolder = keepFolder;
             renderCurrentView();
@@ -2870,6 +2948,8 @@ $("refreshBtn").onclick = () => {
     const keepFolder = mediaFolder;
     apiFetch("/api/files?tab=" + encodeURIComponent(mode) + "&refresh=1").then(data => {
       rawItems = data.items || [];
+      tabPlaylistToken = data.playlist_token || "";
+      folderPlaylistTokens = data.folder_playlist_tokens || {};
       if (mode === "videos") allVideos = rawItems.slice();
       mediaFolder = keepFolder;
       renderCurrentView();
@@ -2982,18 +3062,33 @@ $("zipDownloadBtn").onclick = () => {
     });
 };
 
-$("uploadBtn").onclick = () => $("uploadInput").click();
+$("m3uCopyBtn").onclick = () => {
+  const rel = currentPlaylistUrl(false);
+  if (!rel) return;
+  const fullUrl = location.origin + rel;
+  const msg = rel.includes("token=") ? "Signed M3U playlist link copied" : "M3U playlist link copied";
+  copyTextWithToast(fullUrl, msg);
+};
+
+$("uploadBtn").onclick = () => {
+  if (serverInfo.upload === false) { showToast("Uploads are disabled"); return; }
+  $("uploadInput").click();
+};
 $("uploadInput").onchange = e => {
   uploadFiles(e.target.files);
   e.target.value = "";
 };
 
 const contentEl = $("content");
-contentEl.addEventListener("dragover", e => { e.preventDefault(); contentEl.classList.add("dragover"); });
+contentEl.addEventListener("dragover", e => {
+  e.preventDefault();
+  if (serverInfo.upload !== false) contentEl.classList.add("dragover");
+});
 contentEl.addEventListener("dragleave", e => { if (e.target === contentEl) contentEl.classList.remove("dragover"); });
 contentEl.addEventListener("drop", e => {
   e.preventDefault();
   contentEl.classList.remove("dragover");
+  if (serverInfo.upload === false) { showToast("Uploads are disabled"); return; }
   if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) uploadFiles(e.dataTransfer.files);
 });
 
@@ -3154,6 +3249,52 @@ def verify_file_token(rel_path, token):
         return False
     expected = make_file_token(rel_path)
     return hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8"))
+
+
+def make_playlist_token(tab, scope_dir=None):
+    scope = "*" if scope_dir is None else scope_dir
+    msg = f"playlist:{tab}:{scope}"
+    return hmac.new(SESSION_KEY, msg.encode("utf-8"), hashlib.sha256).hexdigest()[:32]
+
+
+def verify_playlist_token(tab, scope_dir, token):
+    if not token or not isinstance(token, str):
+        return False
+    expected = make_playlist_token(tab, scope_dir)
+    return hmac.compare_digest(token.encode("utf-8"), expected.encode("utf-8"))
+
+
+def _nat_key(text):
+    return [int(p) if p.isdigit() else p.lower() for p in re.split(r"(\d+)", text)]
+
+
+def build_m3u_playlist(items, base_url, sort_by="name"):
+    ordered = list(items)
+    if sort_by == "name_desc":
+        ordered.sort(key=lambda x: _nat_key(x["name"]), reverse=True)
+    elif sort_by == "new":
+        ordered.sort(key=lambda x: x.get("mtime", 0), reverse=True)
+    elif sort_by == "old":
+        ordered.sort(key=lambda x: x.get("mtime", 0))
+    elif sort_by == "big":
+        ordered.sort(key=lambda x: x.get("size", 0), reverse=True)
+    elif sort_by == "small":
+        ordered.sort(key=lambda x: x.get("size", 0))
+    else:
+        ordered.sort(key=lambda x: (_nat_key(x["path"]), _nat_key(x["name"])))
+
+    lines = ["#EXTM3U"]
+    for item in ordered:
+        dur = item.get("duration")
+        dur_sec = int(round(dur)) if isinstance(dur, (int, float)) and dur > 0 else -1
+        title = item["name"].replace("\r", " ").replace("\n", " ")
+        encoded_path = "/".join(quote(seg, safe="") for seg in item["path"].split("/"))
+        url = f"{base_url}/f/{encoded_path}"
+        if PASSWORD is not None:
+            url += "?token=" + quote(make_file_token(item["path"]), safe="")
+        lines.append(f"#EXTINF:{dur_sec},{title}")
+        lines.append(url)
+    return ("\n".join(lines) + "\n").encode("utf-8")
 
 
 def progress_path():
@@ -3621,6 +3762,16 @@ class Handler(BaseHTTPRequestHandler):
     def send_forbidden(self):
         self.send_json({"error": "Forbidden"}, status=403)
 
+    def send_uploads_disabled(self):
+        self.send_json({"error": "Uploads are disabled on this server."}, status=403)
+
+    def request_base_url(self):
+        raw_host = (self.headers.get("Host") or "").strip()
+        if raw_host and not any(c in raw_host for c in (" ", "\t", "\r", "\n", "/", "@")):
+            return f"http://{raw_host}"
+        ip = lan_ip() or "127.0.0.1"
+        return f"http://{ip}:{self.server.server_port}" 
+
     def do_HEAD(self):
         self._head_only = True
         try:
@@ -3656,6 +3807,21 @@ class Handler(BaseHTTPRequestHandler):
                         rel_norm_t = os.path.relpath(full_t, ROOT).replace(os.sep, "/")
                         if verify_file_token(rel_norm_t, token):
                             authed = True
+                elif path == "/api/playlist":
+                    tab_t = (qs.get("tab") or [""])[0].lower()
+                    if tab_t in ("videos", "audio"):
+                        has_dir_t = "dir" in qs
+                        if not has_dir_t:
+                            if verify_playlist_token(tab_t, None, token):
+                                authed = True
+                        else:
+                            ok_t, full_t = resolve_safe((qs.get("dir") or [""])[0])
+                            if ok_t and full_t:
+                                rel_d_t = os.path.relpath(full_t, ROOT).replace(os.sep, "/")
+                                if rel_d_t == ".":
+                                    rel_d_t = ""
+                                if verify_playlist_token(tab_t, rel_d_t, token):
+                                    authed = True
                 if not authed:
                     return self.send_unauth()
 
@@ -3676,6 +3842,7 @@ class Handler(BaseHTTPRequestHandler):
                     "bookmarks": bookmarks,
                     "counts": compute_counts(force_refresh=force_refresh),
                     "disk": get_disk_info(),
+                    "upload": UPLOAD_ENABLED,
                 })
 
             if path == "/api/browse":
@@ -3691,7 +3858,48 @@ class Handler(BaseHTTPRequestHandler):
                 tab = (qs.get("tab") or ["videos"])[0].lower()
                 if tab not in ("videos", "images", "audio", "downloads"):
                     return self.send_json({"error": "Invalid tab"}, status=400)
-                return self.send_json({"tab": tab, "items": scan_filtered(tab, force_refresh=force_refresh)})
+                items = scan_filtered(tab, force_refresh=force_refresh)
+                payload = {"tab": tab, "items": items}
+                if PASSWORD is not None and tab in ("videos", "audio"):
+                    payload["playlist_token"] = make_playlist_token(tab, None)
+                    folders = {
+                        (it["path"].rsplit("/", 1)[0] if "/" in it["path"] else "")
+                        for it in items
+                    }
+                    payload["folder_playlist_tokens"] = {
+                        fp: make_playlist_token(tab, fp) for fp in folders
+                    }
+                return self.send_json(payload)
+
+            if path == "/api/playlist":
+                tab = (qs.get("tab") or [""])[0].lower()
+                if tab not in ("videos", "audio"):
+                    return self.send_json({"error": "Playlist supports videos or audio only"}, status=400)
+                items = scan_filtered(tab, force_refresh=force_refresh)
+                fname_base = tab
+                if "dir" in qs:
+                    rel_dir = (qs.get("dir") or [""])[0]
+                    ok, full_dir = resolve_safe(rel_dir)
+                    if not ok:
+                        return self.send_forbidden()
+                    if not os.path.isdir(full_dir):
+                        return self.send_json({"error": "Folder not found"}, status=404)
+                    rel_norm = os.path.relpath(full_dir, ROOT).replace(os.sep, "/")
+                    if rel_norm == ".":
+                        rel_norm = ""
+                    items = [
+                        it for it in items
+                        if (it["path"].rsplit("/", 1)[0] if "/" in it["path"] else "") == rel_norm
+                    ]
+                    fname_base = os.path.basename(full_dir) if rel_norm else (os.path.basename(ROOT) or tab)
+                sort_by = (qs.get("sort") or ["name"])[0].lower()
+                m3u_bytes = build_m3u_playlist(items, self.request_base_url(), sort_by=sort_by)
+                safe_name = re.sub(r"[^a-zA-Z0-9._-]+", "_", fname_base).strip("_") or tab
+                as_dl = (qs.get("download") or ["0"])[0] == "1"
+                extra = {"X-Content-Type-Options": "nosniff"}
+                if as_dl:
+                    extra["Content-Disposition"] = f'attachment; filename="{safe_name}.m3u"'
+                return self.send_bytes(m3u_bytes, "audio/x-mpegurl; charset=utf-8", extra_headers=extra)
 
             if path == "/api/videos":
                 return self.send_json(scan_filtered("videos", force_refresh=force_refresh))
@@ -3895,6 +4103,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json({"ok": True, "cached": False})
 
             if path == "/api/upload":
+                if not UPLOAD_ENABLED:
+                    return self.send_uploads_disabled()
                 rel_dir = (qs.get("dir") or [""])[0]
                 raw_name = (qs.get("name") or [""])[0]
                 ok, target_dir = resolve_safe(rel_dir)
@@ -4095,7 +4305,7 @@ def lan_ip():
 
 
 def main():
-    global ROOT, ROOT_ID, PASSWORD
+    global ROOT, ROOT_ID, PASSWORD, UPLOAD_ENABLED
     ap = argparse.ArgumentParser(description="Local file server & media browser for any folder")
     ap.add_argument("folder", nargs="?", default=".", help="root folder to serve (default: current)")
     ap.add_argument("-p", "--port", type=int, default=8000)
@@ -4107,6 +4317,11 @@ def main():
         const="",
         default=None,
         help="require a password (omit value to generate a random code; or set GALLERY_PASSWORD)",
+    )
+    ap.add_argument(
+        "--no-upload",
+        action="store_true",
+        help="disable file uploads (browse, stream, and download only)",
     )
     args = ap.parse_args()
 
@@ -4127,6 +4342,8 @@ def main():
         PASSWORD = env_pw
     else:
         PASSWORD = None
+
+    UPLOAD_ENABLED = not args.no_upload
 
     host = "0.0.0.0" if args.lan else "127.0.0.1"
     server = None
@@ -4149,9 +4366,15 @@ def main():
         print(f"Password: {PASSWORD}")
     elif PASSWORD is not None:
         print("Password protection: enabled")
+    if not UPLOAD_ENABLED:
+        print("Uploads: disabled (--no-upload)")
     if args.lan and PASSWORD is None:
-        print("WARNING: --lan without a password. Anyone on this network can browse,")
-        print("         download and UPLOAD files. Only use it on a network you trust.")
+        if UPLOAD_ENABLED:
+            print("WARNING: --lan without a password. Anyone on this network can browse,")
+            print("         download and UPLOAD files. Only use it on a network you trust.")
+        else:
+            print("WARNING: --lan without a password. Anyone on this network can browse and download.")
+            print("         Only use it on a network you trust.")
     if FFMPEG_BIN:
         print("Thumbnails: server-side ffmpeg cache enabled (.cache/thumbs)")
     else:
