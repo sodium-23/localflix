@@ -64,7 +64,7 @@ PROGRESS_FILE = ".gallery_progress.json"
 PROGRESS_LOCK = threading.Lock()
 THUMB_CACHE_REL = os.path.join(".cache", "thumbs")
 UPLOAD_CACHE_REL = os.path.join(".cache", "uploads")
-UPLOAD_CHUNK_MAX = 32 * 1024 * 1024
+UPLOAD_CHUNK_MAX = 16 * 1024 * 1024
 UPLOAD_PART_TTL = 24 * 3600
 UPLOAD_CLEAN_INTERVAL = 600.0
 UPLOAD_CLEAN_LAST = None
@@ -544,7 +544,7 @@ PAGE = r"""<!DOCTYPE html>
   }
   body.blur-on .dropdown-menu,
   body.blur-on .tasks-popover {
-    background: var(--popover-glass);
+    background: rgba(14, 16, 22, 0.92);
     backdrop-filter: blur(20px) saturate(160%);
     -webkit-backdrop-filter: blur(20px) saturate(160%);
   }
@@ -2920,10 +2920,14 @@ window.addEventListener("pagehide", () => {
 });
 
 /* Resumable Chunked Upload Pipeline */
-const UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024;
+const UPLOAD_CHUNK_BYTES = 2 * 1024 * 1024;
 const UPLOAD_CONCURRENCY = 2;
-const UPLOAD_AUTO_RETRIES = 3;
+const UPLOAD_AUTO_RETRIES = 4;
+const UPLOAD_PROBE_TIMEOUT_MS = 10000;
+const UPLOAD_CHUNK_TIMEOUT_MS = 35000;
+const UPLOAD_STALL_TIMEOUT_MS = 15000;
 const uploadQueue = [];
+const activeUploadJobs = new Map();
 let uploadActive = 0;
 let uploadNeedsRefresh = false;
 
@@ -2944,67 +2948,157 @@ function reloadAfterUploads() {
   }
 }
 
+function readBlobBytes(blob) {
+  if (blob.arrayBuffer) {
+    return blob.arrayBuffer().then(buf => new Uint8Array(buf));
+  }
+  return new Promise((resolve, reject) => {
+    const fr = new FileReader();
+    fr.onload = () => resolve(new Uint8Array(fr.result || new ArrayBuffer(0)));
+    fr.onerror = () => reject(new Error("Read error"));
+    fr.readAsArrayBuffer(blob);
+  });
+}
+
+async function computeFileFingerprint(file) {
+  try {
+    const sz = Number(file.size || 0);
+    const sample = 65536;
+    const head = await readBlobBytes(file.slice(0, Math.min(sz, sample)));
+    const tail = sz > sample ? await readBlobBytes(file.slice(Math.max(0, sz - sample), sz)) : new Uint8Array(0);
+    let h1 = 0x811c9dc5 >>> 0;
+    let h2 = 0x9e3779b9 >>> 0;
+    const mix = arr => {
+      for (let i = 0; i < arr.length; i++) {
+        h1 ^= arr[i];
+        h1 = Math.imul(h1, 0x01000193) >>> 0;
+        h2 ^= arr[i];
+        h2 = Math.imul(h2, 0x85ebca6b) >>> 0;
+      }
+    };
+    mix(head);
+    mix(tail);
+    return h1.toString(16).padStart(8, "0") + h2.toString(16).padStart(8, "0");
+  } catch (e) {
+    return "sz" + String(file.size || 0);
+  }
+}
+
 function uploadMetaQs(job) {
   return (
     "dir=" + encodeURIComponent(job.dir) +
     "&name=" + encodeURIComponent(job.file.name) +
     "&total=" + encodeURIComponent(String(job.total)) +
-    "&mtime=" + encodeURIComponent(String(job.mtime))
+    "&fp=" + encodeURIComponent(job.fp)
   );
 }
 
 function probeUploadOffset(job) {
-  return fetch("/api/upload/status?" + uploadMetaQs(job)).then(r => {
-    if (r.status === 401) { location.href = "/login"; throw Object.assign(new Error("auth"), { fatal: true }); }
-    if (r.status === 403 || r.status === 400 || r.status === 404) {
-      return r.json().catch(() => ({})).then(d => {
-        throw Object.assign(new Error((d && d.error) || ("HTTP " + r.status)), { fatal: true });
-      });
-    }
-    if (!r.ok) throw new Error("HTTP " + r.status);
-    return r.json();
-  });
+  const ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+  job.probeCtrl = ctrl;
+  let timedOut = false;
+  const tid = setTimeout(() => {
+    timedOut = true;
+    if (ctrl) ctrl.abort();
+  }, UPLOAD_PROBE_TIMEOUT_MS);
+
+  return fetch("/api/upload/status?" + uploadMetaQs(job), {
+    cache: "no-store",
+    signal: ctrl ? ctrl.signal : undefined
+  })
+    .then(r => {
+      if (r.status === 401) { location.href = "/login"; throw Object.assign(new Error("auth"), { fatal: true }); }
+      if (r.status === 403 || r.status === 400 || r.status === 404) {
+        return r.json().catch(() => ({})).then(d => {
+          throw Object.assign(new Error((d && d.error) || ("HTTP " + r.status)), { fatal: true });
+        });
+      }
+      if (!r.ok) throw new Error("HTTP " + r.status);
+      return r.json();
+    })
+    .catch(err => {
+      if (job.cancelled) throw Object.assign(new Error("Cancelled"), { cancelled: true });
+      if (timedOut) throw new Error("Server timeout");
+      if (err && err.fatal) throw err;
+      throw new Error((err && err.message && err.message !== "Failed to fetch") ? err.message : "Network error");
+    })
+    .finally(() => {
+      clearTimeout(tid);
+      if (job.probeCtrl === ctrl) job.probeCtrl = null;
+    });
 }
 
 function sendUploadChunk(job, offset, blob) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     job.xhr = xhr;
+    let settled = false;
+    let stalled = false;
+    let stallTimer = null;
+
+    const clearStall = () => {
+      if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; }
+    };
+    const bumpStall = () => {
+      clearStall();
+      stallTimer = setTimeout(() => {
+        if (settled) return;
+        stalled = true;
+        try { xhr.abort(); } catch (e) {}
+      }, UPLOAD_STALL_TIMEOUT_MS);
+    };
+    const finish = (fn, val) => {
+      if (settled) return;
+      settled = true;
+      clearStall();
+      if (job.xhr === xhr) job.xhr = null;
+      fn(val);
+    };
+
     const qs = uploadMetaQs(job) + "&offset=" + encodeURIComponent(String(offset));
     xhr.open("POST", "/api/upload?" + qs, true);
+    xhr.timeout = UPLOAD_CHUNK_TIMEOUT_MS;
+    bumpStall();
+
     xhr.upload.onprogress = e => {
       if (job.cancelled) return;
+      bumpStall();
       if (job.total > 0) {
         const sent = Math.min(job.total, offset + (e.loaded || 0));
         job.task.pct = (sent / job.total) * 100;
         job.task.note = "";
+        job.task.err = "";
         renderTasks();
       }
     };
     xhr.onload = () => {
-      job.xhr = null;
-      if (xhr.status === 401) { location.href = "/login"; reject(Object.assign(new Error("auth"), { fatal: true })); return; }
+      if (xhr.status === 401) {
+        location.href = "/login";
+        finish(reject, Object.assign(new Error("auth"), { fatal: true }));
+        return;
+      }
       let data = {};
       try { data = JSON.parse(xhr.responseText || "{}"); } catch (e) {}
       if (xhr.status >= 200 && xhr.status < 300) {
-        resolve({ ok: true, status: xhr.status, data });
+        finish(resolve, { ok: true, status: xhr.status, data });
         return;
       }
       if (xhr.status === 409 && typeof data.expected_offset === "number") {
-        resolve({ ok: false, mismatch: true, expected: data.expected_offset });
+        finish(resolve, { ok: false, mismatch: true, expected: data.expected_offset });
         return;
       }
       const err = new Error(data.error || ("HTTP " + xhr.status));
       if (xhr.status === 400 || xhr.status === 403 || xhr.status === 404 || xhr.status === 413) err.fatal = true;
-      reject(err);
+      finish(reject, err);
     };
-    xhr.onerror = () => {
-      job.xhr = null;
-      reject(new Error("Network error"));
-    };
+    xhr.ontimeout = () => finish(reject, new Error("Chunk timeout"));
+    xhr.onerror = () => finish(reject, new Error("Network error"));
     xhr.onabort = () => {
-      job.xhr = null;
-      reject(Object.assign(new Error("Cancelled"), { cancelled: true }));
+      if (stalled && !job.cancelled) {
+        finish(reject, new Error("Upload stalled"));
+      } else {
+        finish(reject, Object.assign(new Error("Cancelled"), { cancelled: true }));
+      }
     };
     xhr.send(blob);
   });
@@ -3014,7 +3108,7 @@ async function runUploadJob(job) {
   const { task, file } = job;
   task.state = "running";
   task.err = "";
-  task.note = "";
+  task.note = "Checking...";
   renderTasks();
 
   let attempt = 0;
@@ -3022,9 +3116,13 @@ async function runUploadJob(job) {
 
   while (!job.cancelled) {
     try {
+      task.note = attempt > 0 ? ("Reconnecting (" + attempt + "/" + UPLOAD_AUTO_RETRIES + ")...") : "Checking...";
+      renderTasks();
       const st = await probeUploadOffset(job);
       if (job.cancelled) return;
       let offset = Math.max(0, Math.min(job.total, Number(st.uploaded || 0)));
+      task.note = "";
+      task.err = "";
       if (offset > 0 && job.total > 0) {
         task.pct = (offset / job.total) * 100;
         renderTasks();
@@ -3032,6 +3130,8 @@ async function runUploadJob(job) {
           announcedResume = true;
           showToast("Resuming " + file.name + " from " + Math.round(task.pct) + "%");
         }
+      } else {
+        renderTasks();
       }
 
       if (job.total === 0) {
@@ -3040,8 +3140,10 @@ async function runUploadJob(job) {
         task.pct = 100;
         task.state = "done";
         task.note = "";
+        task.err = "";
         task.cancelFn = null;
         task.retryFn = null;
+        activeUploadJobs.delete(job.dedupeKey);
         uploadNeedsRefresh = true;
         renderTasks();
         return;
@@ -3061,6 +3163,7 @@ async function runUploadJob(job) {
         offset = (res.data && typeof res.data.uploaded === "number") ? res.data.uploaded : end;
         task.pct = Math.min(100, (offset / job.total) * 100);
         task.note = "";
+        task.err = "";
         renderTasks();
         if (res.data && res.data.done) {
           offset = job.total;
@@ -3072,8 +3175,10 @@ async function runUploadJob(job) {
         task.pct = 100;
         task.state = "done";
         task.note = "";
+        task.err = "";
         task.cancelFn = null;
         task.retryFn = null;
+        activeUploadJobs.delete(job.dedupeKey);
         uploadNeedsRefresh = true;
         renderTasks();
       }
@@ -3081,26 +3186,29 @@ async function runUploadJob(job) {
     } catch (err) {
       if (job.cancelled || (err && err.cancelled)) return;
       if (err && err.message === "auth") return;
+      const reason = (err && err.message) ? err.message : "Connection lost";
       if (err && err.fatal) {
         task.state = "error";
-        task.err = err.message || "Failed";
+        task.err = reason;
         task.note = "";
         task.cancelFn = null;
         task.retryFn = null;
+        activeUploadJobs.delete(job.dedupeKey);
         renderTasks();
         return;
       }
       attempt++;
       if (attempt <= UPLOAD_AUTO_RETRIES) {
-        const waitMs = attempt === 1 ? 1000 : (attempt === 2 ? 2500 : 5000);
-        task.note = "Retry " + attempt + "/" + UPLOAD_AUTO_RETRIES + "...";
+        const waitMs = attempt === 1 ? 1000 : (attempt === 2 ? 2000 : (attempt === 3 ? 4000 : 6000));
+        task.note = "Retry " + attempt + "/" + UPLOAD_AUTO_RETRIES;
+        task.err = reason;
         renderTasks();
         await new Promise(r => setTimeout(r, waitMs));
         continue;
       }
       task.state = "paused";
       task.note = "";
-      task.err = (err && err.message) ? err.message : "Connection lost";
+      task.err = reason;
       renderTasks();
       return;
     }
@@ -3127,11 +3235,15 @@ function pumpUploads() {
 
 function cancelUploadJob(job) {
   job.cancelled = true;
+  if (job.probeCtrl) {
+    try { job.probeCtrl.abort(); } catch (e) {}
+  }
   if (job.xhr) {
     try { job.xhr.abort(); } catch (e) {}
   }
   const qi = uploadQueue.indexOf(job);
   if (qi > -1) uploadQueue.splice(qi, 1);
+  activeUploadJobs.delete(job.dedupeKey);
   job.task.state = "error";
   job.task.err = "Cancelled";
   job.task.note = "";
@@ -3141,24 +3253,40 @@ function cancelUploadJob(job) {
   renderTasks();
 }
 
-function uploadFiles(fileList) {
+async function uploadFiles(fileList) {
   if (serverInfo.upload === false) { showToast("Uploads are disabled"); return; }
   const files = Array.from(fileList || []);
   if (!files.length) return;
   const targetDir = mode === "browse" ? currentDir : (mediaFolder || "");
   $("tasksPopover").classList.add("open");
 
-  files.forEach(file => {
+  for (const file of files) {
+    const fp = await computeFileFingerprint(file);
+    const dedupeKey = targetDir + "|" + file.name + "|" + Number(file.size || 0) + "|" + fp;
+    const existing = activeUploadJobs.get(dedupeKey);
+    if (existing && !existing.cancelled) {
+      if (existing.task.state === "paused" && existing.task.retryFn) {
+        showToast("Resuming " + file.name);
+        existing.task.retryFn();
+      } else if (existing.task.state === "running" || existing.task.state === "queued") {
+        showToast(file.name + " is already uploading");
+      }
+      continue;
+    }
+
     const task = { id: taskSeq++, name: "Upload: " + file.name, pct: 0, state: "queued", err: "", note: "" };
     const job = {
       file,
       dir: targetDir,
       total: Number(file.size || 0),
-      mtime: Number(file.lastModified || 0),
+      fp,
+      dedupeKey,
       task,
       xhr: null,
+      probeCtrl: null,
       cancelled: false
     };
+    activeUploadJobs.set(dedupeKey, job);
     task.retryFn = () => {
       if (job.cancelled || task.state === "running" || task.state === "queued") return;
       task.state = "queued";
@@ -3171,7 +3299,7 @@ function uploadFiles(fileList) {
     task.cancelFn = () => cancelUploadJob(job);
     tasks.push(task);
     uploadQueue.push(job);
-  });
+  }
   renderTasks();
   pumpUploads();
 }
@@ -4045,6 +4173,16 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass  # keep the terminal quiet
 
+    def handle(self):
+        try:
+            super().handle()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, socket.timeout):
+            pass
+        except OSError as exc:
+            if "timed out" in str(exc).lower():
+                return
+            raise
+
     def is_authed(self):
         if PASSWORD is None:
             return True
@@ -4257,9 +4395,9 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json({"error": "Invalid total size"}, status=400)
                 if total < 0:
                     return self.send_json({"error": "Invalid total size"}, status=400)
-                mtime_tag = (qs.get("mtime") or ["0"])[0][:32]
+                fp_tag = ((qs.get("fp") or qs.get("mtime") or ["0"])[0])[:64]
                 sweep_stale_upload_parts()
-                pkey = upload_part_key(target_dir, fname, total, mtime_tag)
+                pkey = upload_part_key(target_dir, fname, total, fp_tag)
                 ppath = upload_part_path(pkey)
                 uploaded = 0
                 exists = False
@@ -4369,7 +4507,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_file(full, as_download=as_download)
 
             self.send_error(404)
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, socket.timeout):
             pass
 
     def do_POST(self):
@@ -4492,8 +4630,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json({"error": "Invalid total size"}, status=400)
                 if total < 0:
                     return self.send_json({"error": "Invalid total size"}, status=400)
-                mtime_tag = (qs.get("mtime") or ["0"])[0][:32]
-                pkey = upload_part_key(target_dir, fname, total, mtime_tag)
+                fp_tag = ((qs.get("fp") or qs.get("mtime") or ["0"])[0])[:64]
+                pkey = upload_part_key(target_dir, fname, total, fp_tag)
                 ppath = upload_part_path(pkey)
                 removed = False
                 with get_upload_part_lock(pkey):
@@ -4541,10 +4679,32 @@ class Handler(BaseHTTPRequestHandler):
                         return self.send_json({"error": "Invalid upload range"}, status=400)
                     if length > UPLOAD_CHUNK_MAX:
                         self.close_connection = True
-                        return self.send_json({"error": "Chunk exceeds 32 MB limit"}, status=413)
+                        return self.send_json({"error": "Chunk exceeds 16 MB limit"}, status=413)
 
-                    mtime_tag = (qs.get("mtime") or ["0"])[0][:32]
-                    pkey = upload_part_key(target_dir, fname, total, mtime_tag)
+                    # Read chunk body BEFORE taking the per-file lock so slow/stalled
+                    # sockets never block /api/upload/status or retries, and 409 responses
+                    # keep HTTP/1.1 Keep-Alive intact without a TCP RST.
+                    buf = bytearray()
+                    left = length
+                    try:
+                        while left > 0:
+                            piece = self.rfile.read(min(1 << 16, left))
+                            if not piece:
+                                break
+                            buf.extend(piece)
+                            left -= len(piece)
+                    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, socket.timeout):
+                        self.close_connection = True
+                        return
+                    except OSError:
+                        self.close_connection = True
+                        return
+                    if left != 0:
+                        self.close_connection = True
+                        return
+
+                    fp_tag = ((qs.get("fp") or qs.get("mtime") or ["0"])[0])[:64]
+                    pkey = upload_part_key(target_dir, fname, total, fp_tag)
                     ppath = upload_part_path(pkey)
 
                     with get_upload_part_lock(pkey):
@@ -4555,7 +4715,6 @@ class Handler(BaseHTTPRequestHandler):
                             except OSError:
                                 cur_size = 0
                         if offset != cur_size:
-                            self.close_connection = True
                             return self.send_json(
                                 {"error": "Offset mismatch", "expected_offset": cur_size},
                                 status=409,
@@ -4564,27 +4723,15 @@ class Handler(BaseHTTPRequestHandler):
                         try:
                             os.makedirs(os.path.dirname(ppath), exist_ok=True)
                             mode_open = "wb" if offset == 0 else "ab"
-                            left = length
-                            written = 0
                             with open(ppath, mode_open) as f:
-                                while left > 0:
-                                    chunk = self.rfile.read(min(1 << 16, left))
-                                    if not chunk:
-                                        break
-                                    f.write(chunk)
-                                    written += len(chunk)
-                                    left -= len(chunk)
+                                if buf:
+                                    f.write(buf)
                                 f.flush()
-                            if left != 0:
-                                self.close_connection = True
-                                return
-                        except (BrokenPipeError, ConnectionResetError):
-                            raise
-                        except OSError:
-                            self.close_connection = True
-                            return self.send_json({"error": "Upload failed"}, status=500)
+                        except OSError as exc:
+                            print(f"[upload] disk write failed for {fname}: {exc}")
+                            return self.send_json({"error": "Disk write failed"}, status=500)
 
-                        new_size = offset + written
+                        new_size = offset + len(buf)
                         if new_size < total:
                             return self.send_json(
                                 {"ok": True, "done": False, "uploaded": new_size, "total": total},
@@ -4596,7 +4743,8 @@ class Handler(BaseHTTPRequestHandler):
                             return self.send_json({"error": "Cannot allocate filename"}, status=409)
                         try:
                             finalize_upload_file(ppath, dst)
-                        except OSError:
+                        except OSError as exc:
+                            print(f"[upload] finalize failed for {fname}: {exc}")
                             return self.send_json({"error": "Could not finalize upload"}, status=500)
 
                     release_upload_part_lock(pkey)
@@ -4687,7 +4835,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
 
             self.send_error(404)
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, socket.timeout):
             pass
 
     def send_file(self, path, as_download=False):
