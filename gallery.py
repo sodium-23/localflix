@@ -10,6 +10,7 @@ Usage:
     python3 gallery.py --password          # require a generated random password
     python3 gallery.py --password=secret   # require a specific password (or set GALLERY_PASSWORD)
     python3 gallery.py --no-upload         # disable file uploads (browse, stream, download only)
+    python3 gallery.py --rw --password     # enable file management (mkdir, rename, move, delete to .trash/)
 
 Then open the address it prints (usually http://localhost:8000).
 Only needs Python 3 standard library. Optional: ffmpeg for instant server-side thumbnails.
@@ -85,6 +86,8 @@ BOOKMARK_NAMES = ("DCIM", "Movies", "Recordings", "Download")
 
 PASSWORD = None
 UPLOAD_ENABLED = True
+READ_WRITE = False
+TRASH_REL = ".trash"
 SESSION_COOKIE = "gallery_session"
 SESSION_KEY = secrets.token_bytes(32)
 LOGIN_LOCK = threading.Lock()
@@ -417,7 +420,12 @@ PAGE = r"""<!DOCTYPE html>
   .tool-btn:hover { background: rgba(255,255,255,.09); border-color: var(--border-strong); }
   .tool-btn.primary { background: var(--accent); color: #05080d; border-color: var(--accent); font-weight: 600; }
   .tool-btn.primary:hover { background: #6bb2ff; }
+  .tool-btn.danger { background: rgba(239,68,68,.16); color: #fca5a5; border-color: rgba(239,68,68,.45); font-weight: 600; }
+  .tool-btn.danger:hover { background: rgba(239,68,68,.28); color: #fff; }
   .tool-btn.active { background: var(--accent-soft); border-color: rgba(78,161,255,.55); color: #9bcaff; }
+  .tool-btn:disabled { opacity: .45; cursor: not-allowed; }
+  .row-act.danger { color: #fca5a5; border-color: rgba(239,68,68,.35); }
+  .row-act.danger:hover { background: rgba(239,68,68,.24); color: #fff; }
   .tool-btn svg { width: 15px; height: 15px; }
 
   /* Custom Frosted Sort Dropdown (MiXplorer style) */
@@ -1104,6 +1112,97 @@ PAGE = r"""<!DOCTYPE html>
   }
   .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
 
+  /* Frosted Action Dialogs (New Folder, Rename, Delete Confirm, Move Picker) */
+  .dlg-backdrop {
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.72);
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    z-index: 1100;
+  }
+  .dlg-backdrop.open { display: flex; }
+  body.blur-on .dlg-backdrop {
+    background: rgba(0, 0, 0, 0.56);
+    backdrop-filter: blur(8px);
+    -webkit-backdrop-filter: blur(8px);
+  }
+  .dlg-box {
+    width: 100%;
+    max-width: 420px;
+    background: #101218;
+    border: 1px solid rgba(255,255,255,.14);
+    border-radius: 14px;
+    box-shadow: 0 20px 50px rgba(0,0,0,.78);
+    padding: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  body.blur-on .dlg-box {
+    background: rgba(16, 18, 24, 0.92);
+    backdrop-filter: blur(22px) saturate(150%);
+    -webkit-backdrop-filter: blur(22px) saturate(150%);
+  }
+  .dlg-title { font-size: 1rem; font-weight: 700; margin: 0; }
+  .dlg-desc { font-size: .84rem; color: var(--muted); margin: 0; line-height: 1.4; }
+  .dlg-input {
+    width: 100%;
+    background: #050608;
+    color: #fff;
+    border: 1px solid var(--border-strong);
+    border-radius: 9px;
+    padding: 9px 12px;
+    font-size: .92rem;
+    outline: none;
+  }
+  .dlg-input:focus { border-color: var(--accent); }
+  .dlg-list {
+    max-height: 240px;
+    overflow-y: auto;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: #07080b;
+    padding: 4px;
+  }
+  .dlg-dir-row {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 10px;
+    border: 1px solid transparent;
+    border-radius: 7px;
+    background: transparent;
+    color: #e5e7eb;
+    font-size: .84rem;
+    text-align: left;
+    cursor: pointer;
+  }
+  .dlg-dir-row:hover { background: rgba(255,255,255,.07); }
+  .dlg-dir-row.selected { background: var(--accent-soft); border-color: rgba(78,161,255,.5); color: #fff; font-weight: 600; }
+  .dlg-dir-row:disabled { opacity: .35; cursor: not-allowed; }
+  .dlg-dir-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+  .dlg-items-preview {
+    max-height: 120px;
+    overflow-y: auto;
+    background: #07080b;
+    border: 1px solid var(--border);
+    border-radius: 9px;
+    padding: 8px 10px;
+    font-size: .8rem;
+    color: #d1d5db;
+    line-height: 1.45;
+  }
+  .dlg-actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: 8px;
+    margin-top: 4px;
+  }
+
   /* Mobile */
   @media (max-width: 860px) {
     .menu-btn { display: inline-flex; }
@@ -1240,6 +1339,11 @@ PAGE = r"""<!DOCTYPE html>
             <span class="tool-label">Select</span>
           </button>
 
+          <button class="tool-btn" id="newFolderBtn" type="button" title="Create new folder" style="display:none">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6a2 2 0 0 1 2-2h4.6a2 2 0 0 1 1.4.58L12.4 6H19a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6z"/><path d="M12 10v6M9 13h6"/></svg>
+            <span class="tool-label">New folder</span>
+          </button>
+
           <button class="tool-btn primary" id="uploadBtn" type="button" title="Upload files to current folder">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 16V4"/><path d="m7 9 5-5 5 5"/><path d="M5 20h14"/></svg>
             <span class="tool-label">Upload</span>
@@ -1268,6 +1372,9 @@ PAGE = r"""<!DOCTYPE html>
         <button class="tool-btn" id="selectAllBtn" type="button">Select all</button>
         <button class="tool-btn primary" id="zipDownloadBtn" type="button">Download ZIP</button>
         <button class="tool-btn" id="bulkWatchBtn" type="button">Mark watched</button>
+        <button class="tool-btn" id="bulkRenameBtn" type="button" style="display:none">Rename</button>
+        <button class="tool-btn" id="bulkMoveBtn" type="button" style="display:none">Move</button>
+        <button class="tool-btn danger" id="bulkDeleteBtn" type="button" style="display:none">Delete</button>
         <button class="tool-btn" id="cancelSelectBtn" type="button">Done</button>
       </div>
 
@@ -1325,6 +1432,32 @@ PAGE = r"""<!DOCTYPE html>
     </div>
   </div>
 
+  <div class="dlg-backdrop" id="actionDlg">
+    <form class="dlg-box" id="actionDlgForm">
+      <h3 class="dlg-title" id="actionDlgTitle"></h3>
+      <p class="dlg-desc" id="actionDlgDesc"></p>
+      <input class="dlg-input" id="actionDlgInput" type="text" autocomplete="off">
+      <div class="dlg-items-preview" id="actionDlgList" style="display:none"></div>
+      <div class="dlg-actions">
+        <button class="tool-btn" id="actionDlgCancel" type="button">Cancel</button>
+        <button class="tool-btn primary" id="actionDlgOk" type="submit">Confirm</button>
+      </div>
+    </form>
+  </div>
+
+  <div class="dlg-backdrop" id="moveDlg">
+    <div class="dlg-box">
+      <h3 class="dlg-title" id="moveDlgTitle">Move to folder</h3>
+      <p class="dlg-desc" id="moveDlgDesc"></p>
+      <input class="dlg-input" id="moveDlgFilter" type="search" placeholder="Filter folders...">
+      <div class="dlg-list" id="moveDlgList"></div>
+      <div class="dlg-actions">
+        <button class="tool-btn" id="moveDlgCancel" type="button">Cancel</button>
+        <button class="tool-btn primary" id="moveDlgOk" type="button">Move here</button>
+      </div>
+    </div>
+  </div>
+
   <div class="toast" id="toast"></div>
 
 <script>
@@ -1333,7 +1466,7 @@ const itemsHost = $("itemsHost"), count = $("count"), modal = $("modal");
 const player = $("player"), imgViewer = $("imgViewer"), audioStage = $("audioStage"), audioPlayer = $("audioPlayer");
 const continueWrap = $("continueWrap"), continueRow = $("continueRow");
 
-let serverInfo = { root_id: "local", root_name: "Home", has_ffmpeg: false, bookmarks: [], counts: {}, disk: null, upload: true };
+let serverInfo = { root_id: "local", root_name: "Home", has_ffmpeg: false, bookmarks: [], counts: {}, disk: null, upload: true, read_write: false };
 let tabPlaylistToken = "";
 let folderPlaylistTokens = {};
 let mode = "browse"; // "browse" | "videos" | "images" | "audio" | "downloads"
@@ -1944,6 +2077,12 @@ function loadThumbJob(v, img, loader, dur) {
 }
 
 /* Selection Helpers */
+function isItemSelectable(item) {
+  if (!item || item.is_back || item.is_media_folder) return false;
+  if (item.is_dir) return !!serverInfo.read_write;
+  return true;
+}
+
 function updateSelectUI() {
   document.body.classList.toggle("select-mode", selectMode || selectedPaths.size > 0);
   $("selectModeBtn").classList.toggle("active", selectMode);
@@ -1951,12 +2090,18 @@ function updateSelectUI() {
   bar.classList.toggle("active", selectMode || selectedPaths.size > 0);
   $("selectCount").textContent = selectedPaths.size + " selected";
 
-  const hasVideo = Array.from(selectedPaths).some(p => {
-    const item = shown.find(x => x.path === p);
-    return item && item.type === "video";
-  });
+  const selItems = Array.from(selectedPaths)
+    .map(p => shown.find(x => x.path === p) || rawItems.find(x => x.path === p))
+    .filter(Boolean);
+  const hasVideo = selItems.some(it => !it.is_dir && it.type === "video");
+  const hasFile = selItems.some(it => !it.is_dir);
+  const rw = !!serverInfo.read_write;
+
   $("bulkWatchBtn").style.display = hasVideo ? "" : "none";
-  $("zipDownloadBtn").disabled = selectedPaths.size === 0;
+  $("zipDownloadBtn").disabled = !hasFile;
+  $("bulkRenameBtn").style.display = (rw && selectedPaths.size === 1) ? "" : "none";
+  $("bulkMoveBtn").style.display = (rw && selectedPaths.size > 0) ? "" : "none";
+  $("bulkDeleteBtn").style.display = (rw && selectedPaths.size > 0) ? "" : "none";
 }
 
 function toggleSelect(path, forceState) {
@@ -2041,8 +2186,14 @@ function getBackAction() {
 function renderSidebar() {
   const rootLabel = serverInfo.root_name || "Home";
   const canUpload = serverInfo.upload !== false;
-  $("rootName").textContent = rootLabel + (canUpload ? "" : " · No uploads");
+  const canRw = !!serverInfo.read_write;
+  const flags = [];
+  if (canRw) flags.push("RW");
+  if (!canUpload) flags.push("No uploads");
+  $("rootName").textContent = rootLabel + (flags.length ? " · " + flags.join(" · ") : "");
   $("uploadBtn").style.display = canUpload ? "" : "none";
+  const showNewFolder = canRw && (mode === "browse" || mediaFolder !== null);
+  $("newFolderBtn").style.display = showNewFolder ? "" : "none";
   if (!canUpload) $("content").classList.remove("dragover");
   $("thumbEngine").textContent = serverInfo.has_ffmpeg ? "Server thumbnail cache (ffmpeg)" : "Cached browser thumbnails";
 
@@ -2150,7 +2301,8 @@ function setViewMode(next, manual) {
 /* MiXplorer-style Compact Tile Builder (Back, Folders, General Files, Audio) */
 function buildIconTile(item, onOpen) {
   const isBack = !!item.is_back;
-  const isSelected = !isBack && !item.is_dir && selectedPaths.has(item.path);
+  const selectable = isItemSelectable(item);
+  const isSelected = selectable && selectedPaths.has(item.path);
 
   const tile = document.createElement("div");
   tile.className = "icon-tile" + (isSelected ? " selected" : "");
@@ -2171,9 +2323,11 @@ function buildIconTile(item, onOpen) {
 
   const kind = isBack ? "back" : (item.is_dir ? "folder" : item.type);
   tile.innerHTML =
+    (selectable
+      ? '<button class="card-check" type="button" title="Select"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><path d="m5 12 5 5L20 7"/></svg></button>'
+      : '') +
     (!isBack && !item.is_dir
-      ? '<button class="card-check" type="button" title="Select"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><path d="m5 12 5 5L20 7"/></svg></button>' +
-        '<button class="link-btn" type="button" title="Copy stream link">' + LINK_ICON_SVG + '</button>'
+      ? '<button class="link-btn" type="button" title="Copy stream link">' + LINK_ICON_SVG + '</button>'
       : '') +
     '<div class="icon-art">' + iconSvg(kind, 50) + '</div>' +
     '<div class="icon-name"></div>' +
@@ -2201,7 +2355,7 @@ function buildIconTile(item, onOpen) {
   }
 
   tile.addEventListener("click", () => {
-    if (!isBack && !item.is_dir && (selectMode || selectedPaths.size > 0)) {
+    if (selectable && (selectMode || selectedPaths.size > 0)) {
       toggleSelect(item.path);
       return;
     }
@@ -2366,7 +2520,8 @@ function buildListTable(items, backAction) {
   items.forEach(item => {
     const tr = document.createElement("tr");
     const entry = progress[item.path];
-    const isSel = !item.is_dir && selectedPaths.has(item.path);
+    const selectable = isItemSelectable(item);
+    const isSel = selectable && selectedPaths.has(item.path);
     tr.className = "list-row" + (isSel ? " selected" : "");
 
     const typeLabel = item.is_media_folder
@@ -2385,7 +2540,7 @@ function buildListTable(items, backAction) {
     }
 
     tr.innerHTML =
-      '<td class="col-check">' + (!item.is_dir ? '<input class="row-checkbox" type="checkbox"' + (isSel ? ' checked' : '') + '>' : '') + '</td>' +
+      '<td class="col-check">' + (selectable ? '<input class="row-checkbox" type="checkbox"' + (isSel ? ' checked' : '') + '>' : '') + '</td>' +
       '<td class="col-icon"><div class="list-icon">' + iconSvg(item.is_dir ? "folder" : item.type, 20) + '</div></td>' +
       '<td><div class="list-name-wrap"><span class="list-name"></span>' + (parentHint ? '<span class="list-sub"></span>' : '') + '</div></td>' +
       '<td class="col-type">' + typeLabel + '</td>' +
@@ -2439,8 +2594,31 @@ function buildListTable(items, backAction) {
       actCell.appendChild(dl);
     }
 
+    if (serverInfo.read_write && !item.is_media_folder) {
+      const rn = document.createElement("button");
+      rn.type = "button";
+      rn.className = "row-act";
+      rn.textContent = "Rename";
+      rn.onclick = e => { e.stopPropagation(); openRenameDialog(item); };
+      actCell.appendChild(rn);
+
+      const mv = document.createElement("button");
+      mv.type = "button";
+      mv.className = "row-act";
+      mv.textContent = "Move";
+      mv.onclick = e => { e.stopPropagation(); openMoveDialog([item]); };
+      actCell.appendChild(mv);
+
+      const del = document.createElement("button");
+      del.type = "button";
+      del.className = "row-act danger";
+      del.textContent = "Delete";
+      del.onclick = e => { e.stopPropagation(); openDeleteDialog([item]); };
+      actCell.appendChild(del);
+    }
+
     tr.addEventListener("click", () => {
-      if ((selectMode || selectedPaths.size > 0) && !item.is_dir) {
+      if (selectable && (selectMode || selectedPaths.size > 0)) {
         toggleSelect(item.path);
         return;
       }
@@ -2495,6 +2673,7 @@ function renderCurrentView() {
   $("grpFoldersBtn").classList.toggle("active", mediaGroupByFolder);
   $("grpAllBtn").classList.toggle("active", !mediaGroupByFolder);
   updatePlaylistUI();
+  $("newFolderBtn").style.display = (serverInfo.read_write && (mode === "browse" || mediaFolder !== null)) ? "" : "none";
 
   let working = rawItems;
   if (inMedia && mediaGroupByFolder) {
@@ -2897,6 +3076,14 @@ $("next").onclick = () => openPreviewIndex(idx + 1);
 modal.addEventListener("click", e => { if (e.target === modal) closeModal(); });
 
 document.addEventListener("keydown", e => {
+  if ($("actionDlg").classList.contains("open")) {
+    if (e.key === "Escape") closeActionDlg();
+    return;
+  }
+  if ($("moveDlg").classList.contains("open")) {
+    if (e.key === "Escape") closeMoveDlg();
+    return;
+  }
   if (modal.classList.contains("active")) {
     if (e.key === "Escape") closeModal();
     else if (e.key === "ArrowRight" && (e.shiftKey || !currentVideo)) openPreviewIndex(idx + 1);
@@ -3304,6 +3491,288 @@ async function uploadFiles(fileList) {
   pumpUploads();
 }
 
+
+/* File Management (--rw) */
+let actionDlgResolve = null;
+
+function closeActionDlg() {
+  $("actionDlg").classList.remove("open");
+  actionDlgResolve = null;
+}
+
+function openActionDlg(opts) {
+  $("actionDlgTitle").textContent = opts.title || "";
+  $("actionDlgDesc").textContent = opts.desc || "";
+  const inp = $("actionDlgInput");
+  if (opts.input) {
+    inp.style.display = "";
+    inp.value = opts.value || "";
+    inp.placeholder = opts.placeholder || "";
+  } else {
+    inp.style.display = "none";
+    inp.value = "";
+  }
+  const listEl = $("actionDlgList");
+  if (opts.previewLines && opts.previewLines.length) {
+    listEl.style.display = "";
+    listEl.textContent = opts.previewLines.join("\n");
+  } else {
+    listEl.style.display = "none";
+    listEl.textContent = "";
+  }
+  const okBtn = $("actionDlgOk");
+  okBtn.textContent = opts.okLabel || "Confirm";
+  okBtn.className = "tool-btn " + (opts.danger ? "danger" : "primary");
+  actionDlgResolve = opts.onConfirm || null;
+  $("actionDlg").classList.add("open");
+  if (opts.input) {
+    setTimeout(() => {
+      inp.focus();
+      if (opts.selectStem) {
+        const dot = inp.value.lastIndexOf(".");
+        if (dot > 0) inp.setSelectionRange(0, dot);
+        else inp.select();
+      } else {
+        inp.select();
+      }
+    }, 20);
+  }
+}
+
+$("actionDlgCancel").onclick = closeActionDlg;
+$("actionDlg").addEventListener("click", e => { if (e.target === $("actionDlg")) closeActionDlg(); });
+$("actionDlgForm").addEventListener("submit", e => {
+  e.preventDefault();
+  const fn = actionDlgResolve;
+  const val = $("actionDlgInput").value.trim();
+  closeActionDlg();
+  if (fn) fn(val);
+});
+
+function apiPostJson(url, payload) {
+  return fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload)
+  }).then(r => {
+    if (r.status === 401) { location.href = "/login"; throw new Error("auth"); }
+    return r.json().catch(() => ({})).then(data => {
+      if (!r.ok) throw new Error((data && data.error) || ("HTTP " + r.status));
+      return data;
+    });
+  });
+}
+
+function reloadAfterMutation() {
+  selectMode = false;
+  selectedPaths.clear();
+  updateSelectUI();
+  apiFetch("/api/info?refresh=1").then(info => {
+    serverInfo = info;
+    renderSidebar();
+  }).catch(() => {});
+  if (mode === "browse") {
+    navigateBrowse(currentDir);
+  } else {
+    const keepFolder = mediaFolder;
+    apiFetch("/api/files?tab=" + encodeURIComponent(mode) + "&refresh=1").then(data => {
+      rawItems = data.items || [];
+      tabPlaylistToken = data.playlist_token || "";
+      folderPlaylistTokens = data.folder_playlist_tokens || {};
+      if (mode === "videos") allVideos = rawItems.slice();
+      mediaFolder = keepFolder;
+      renderCurrentView();
+    }).catch(() => {});
+  }
+}
+
+function openNewFolderDialog() {
+  if (!serverInfo.read_write) { showToast("Read-only mode"); return; }
+  const targetDir = mode === "browse" ? currentDir : (mediaFolder || "");
+  openActionDlg({
+    title: "New folder",
+    desc: "Create inside: /" + (targetDir || ""),
+    input: true,
+    placeholder: "Folder name",
+    okLabel: "Create",
+    onConfirm: name => {
+      if (!name) return;
+      apiPostJson("/api/mkdir", { dir: targetDir, name })
+        .then(res => {
+          showToast("Created folder: " + (res.name || name));
+          reloadAfterMutation();
+        })
+        .catch(e => { if (e.message !== "auth") showToast(e.message || "Could not create folder"); });
+    }
+  });
+}
+
+function openRenameDialog(item) {
+  if (!serverInfo.read_write || !item || !item.path) return;
+  openActionDlg({
+    title: "Rename",
+    desc: item.path,
+    input: true,
+    value: item.name,
+    selectStem: !item.is_dir,
+    okLabel: "Rename",
+    onConfirm: newName => {
+      if (!newName || newName === item.name) return;
+      apiPostJson("/api/rename", { path: item.path, new_name: newName })
+        .then(res => {
+          if (progress[item.path] && res.path) {
+            progress[res.path] = progress[item.path];
+            delete progress[item.path];
+            saveLocal();
+          }
+          showToast("Renamed to " + (res.name || newName));
+          reloadAfterMutation();
+        })
+        .catch(e => { if (e.message !== "auth") showToast(e.message || "Rename failed"); });
+    }
+  });
+}
+
+function openDeleteDialog(items) {
+  if (!serverInfo.read_write || !items || !items.length) return;
+  const paths = items.map(x => x.path);
+  const preview = items.slice(0, 8).map(x => (x.is_dir ? "[DIR] " : "") + x.name);
+  if (items.length > 8) preview.push("...and " + (items.length - 8) + " more");
+  openActionDlg({
+    title: "Move to .trash/?",
+    desc: "Selected " + items.length + (items.length === 1 ? " item will be moved to .trash/ (symlinks are unlinked without touching their targets)." : " items will be moved to .trash/ (symlinks are unlinked without touching their targets)."),
+    input: false,
+    previewLines: preview,
+    okLabel: "Move to .trash/",
+    danger: true,
+    onConfirm: () => {
+      apiPostJson("/api/delete", { paths })
+        .then(res => {
+          paths.forEach(p => { delete progress[p]; });
+          saveLocal();
+          const n = ((res.trashed && res.trashed.length) || 0) + ((res.unlinked && res.unlinked.length) || 0);
+          showToast("Moved " + n + (n === 1 ? " item" : " items") + " to .trash/");
+          reloadAfterMutation();
+        })
+        .catch(e => { if (e.message !== "auth") showToast(e.message || "Delete failed"); });
+    }
+  });
+}
+
+let moveState = { items: [], dirs: [], selectedDir: "" };
+
+function closeMoveDlg() {
+  $("moveDlg").classList.remove("open");
+}
+
+function isMoveTargetBlocked(dirPath) {
+  return moveState.items.some(it => {
+    if (!it.is_dir) return false;
+    return dirPath === it.path || dirPath.startsWith(it.path + "/");
+  });
+}
+
+function renderMoveDirList() {
+  const q = $("moveDlgFilter").value.trim().toLowerCase();
+  const listEl = $("moveDlgList");
+  listEl.innerHTML = "";
+  const filtered = moveState.dirs.filter(d => {
+    const label = d ? "/" + d : "/ (Home)";
+    return !q || label.toLowerCase().includes(q);
+  });
+  if (!filtered.length) {
+    const empty = document.createElement("div");
+    empty.className = "task-status";
+    empty.style.padding = "10px";
+    empty.textContent = "No matching folders";
+    listEl.appendChild(empty);
+    return;
+  }
+  filtered.forEach(d => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    const blocked = isMoveTargetBlocked(d);
+    btn.className = "dlg-dir-row" + (moveState.selectedDir === d ? " selected" : "");
+    btn.disabled = blocked;
+    btn.innerHTML = iconSvg("folder", 18) + '<span class="dlg-dir-path"></span>';
+    btn.querySelector(".dlg-dir-path").textContent = d ? "/" + d : "/ (" + (serverInfo.root_name || "Home") + ")";
+    btn.onclick = () => {
+      moveState.selectedDir = d;
+      renderMoveDirList();
+    };
+    listEl.appendChild(btn);
+  });
+}
+
+function openMoveDialog(items) {
+  if (!serverInfo.read_write || !items || !items.length) return;
+  moveState.items = items;
+  moveState.selectedDir = mode === "browse" ? currentDir : (mediaFolder || "");
+  $("moveDlgTitle").textContent = "Move " + items.length + (items.length === 1 ? " item" : " items");
+  $("moveDlgDesc").textContent = items.length === 1 ? items[0].name : (items.length + " selected items");
+  $("moveDlgFilter").value = "";
+  $("moveDlgList").innerHTML = '<div class="task-status" style="padding:10px">Loading folders...</div>';
+  $("moveDlg").classList.add("open");
+  apiFetch("/api/dirs")
+    .then(data => {
+      moveState.dirs = (data && data.dirs) || [""];
+      if (isMoveTargetBlocked(moveState.selectedDir)) moveState.selectedDir = "";
+      renderMoveDirList();
+    })
+    .catch(e => {
+      if (e.message !== "auth") showToast(e.message || "Could not load folders");
+      closeMoveDlg();
+    });
+}
+
+$("moveDlgFilter").addEventListener("input", renderMoveDirList);
+$("moveDlgCancel").onclick = closeMoveDlg;
+$("moveDlg").addEventListener("click", e => { if (e.target === $("moveDlg")) closeMoveDlg(); });
+$("moveDlgOk").onclick = () => {
+  const targetDir = moveState.selectedDir;
+  if (isMoveTargetBlocked(targetDir)) {
+    showToast("Cannot move a folder into itself");
+    return;
+  }
+  const paths = moveState.items.map(x => x.path);
+  closeMoveDlg();
+  apiPostJson("/api/move", { paths, target_dir: targetDir })
+    .then(res => {
+      (res.moved || []).forEach(m => {
+        if (m.from && m.to && progress[m.from]) {
+          progress[m.to] = progress[m.from];
+          delete progress[m.from];
+        }
+      });
+      saveLocal();
+      const n = (res.moved && res.moved.length) || 0;
+      const destLabel = targetDir ? "/" + targetDir : "/";
+      showToast(n ? ("Moved " + n + (n === 1 ? " item" : " items") + " to " + destLabel) : "Already in " + destLabel);
+      reloadAfterMutation();
+    })
+    .catch(e => { if (e.message !== "auth") showToast(e.message || "Move failed"); });
+};
+
+function getSelectedItemObjects() {
+  return Array.from(selectedPaths)
+    .map(p => shown.find(x => x.path === p) || rawItems.find(x => x.path === p))
+    .filter(Boolean);
+}
+
+$("newFolderBtn").onclick = openNewFolderDialog;
+$("bulkRenameBtn").onclick = () => {
+  const sel = getSelectedItemObjects();
+  if (sel.length === 1) openRenameDialog(sel[0]);
+};
+$("bulkMoveBtn").onclick = () => {
+  const sel = getSelectedItemObjects();
+  if (sel.length) openMoveDialog(sel);
+};
+$("bulkDeleteBtn").onclick = () => {
+  const sel = getSelectedItemObjects();
+  if (sel.length) openDeleteDialog(sel);
+};
+
 /* Controls & Events */
 function closeSidebar() {
   $("sidebar").classList.remove("open");
@@ -3393,7 +3862,7 @@ $("cancelSelectBtn").onclick = () => {
   renderCurrentView();
 };
 $("selectAllBtn").onclick = () => {
-  const selectable = shown.filter(x => !x.is_dir);
+  const selectable = shown.filter(isItemSelectable);
   const allChecked = selectable.length > 0 && selectable.every(x => selectedPaths.has(x.path));
   if (allChecked) selectedPaths.clear();
   else selectable.forEach(x => selectedPaths.add(x.path));
@@ -3413,8 +3882,8 @@ $("bulkWatchBtn").onclick = () => {
   renderCurrentView();
 };
 $("zipDownloadBtn").onclick = () => {
-  const paths = Array.from(selectedPaths);
-  if (!paths.length) return;
+  const paths = getSelectedItemObjects().filter(x => !x.is_dir).map(x => x.path);
+  if (!paths.length) { showToast("Select at least one file to ZIP"); return; }
   const task = { id: taskSeq++, name: "ZIP (" + paths.length + " files)", pct: 40, state: "running", err: "" };
   tasks.push(task);
   renderTasks();
@@ -3598,6 +4067,133 @@ def resolve_safe(rel_path):
     if not inside_root(resolved):
         return False, None
     return True, resolved
+
+
+def validate_entry_name(raw_name):
+    """Validate a single file/folder name for mkdir or rename (no slashes, no hidden dotfiles)."""
+    if not isinstance(raw_name, str):
+        return None
+    name = raw_name.strip()
+    if (
+        not name
+        or len(name) > 255
+        or "/" in name
+        or "\\" in name
+        or "\x00" in name
+        or name in (".", "..")
+        or name.startswith(".")
+    ):
+        return None
+    return name
+
+
+def resolve_safe_entry(rel_path):
+    """
+    Root Lock for mutations (delete / rename / move):
+    Validate the parent directory with realpath, but DO NOT dereference the leaf
+    entry itself so symlink operations never follow and wipe/rename targets.
+    Refuses ROOT, empty paths, traversal, and hidden dotfiles/folders.
+    Returns (ok, raw_path, parent_real, rel_norm).
+    """
+    if not isinstance(rel_path, str) or "\x00" in rel_path:
+        return False, None, None, None
+    cleaned = rel_path.replace("\\", "/").strip("/")
+    parts = [p for p in cleaned.split("/") if p]
+    if not parts:
+        return False, None, None, None
+    for p in parts:
+        if p in (".", "..") or p.startswith("."):
+            return False, None, None, None
+    parent_parts = parts[:-1]
+    leaf = parts[-1]
+    parent_cand = os.path.join(ROOT, *parent_parts) if parent_parts else ROOT
+    parent_real = os.path.realpath(parent_cand)
+    if not inside_root(parent_real) or not os.path.isdir(parent_real):
+        return False, None, None, None
+    raw_path = os.path.join(parent_real, leaf)
+    rel_norm = os.path.relpath(raw_path, ROOT).replace(os.sep, "/")
+    return True, raw_path, parent_real, rel_norm
+
+
+def remap_progress_paths(old_rel, new_rel=None):
+    """Update or clear watch-progress keys when a file or folder is renamed/moved/deleted."""
+    with PROGRESS_LOCK:
+        store = load_progress()
+        if not store:
+            return
+        changed = False
+        prefix = old_rel + "/"
+        for k in list(store.keys()):
+            if k == old_rel:
+                val = store.pop(k)
+                if new_rel:
+                    store[new_rel] = val
+                changed = True
+            elif k.startswith(prefix):
+                val = store.pop(k)
+                if new_rel:
+                    store[new_rel + "/" + k[len(prefix):]] = val
+                changed = True
+        if changed:
+            save_progress(store)
+
+
+def move_entry_safe(src_raw, dst_raw):
+    """Move a file, folder, or symlink atomically without dereferencing symlinks."""
+    try:
+        os.rename(src_raw, dst_raw)
+    except OSError as exc:
+        if exc.errno != errno.EXDEV:
+            raise
+        if os.path.islink(src_raw):
+            os.symlink(os.readlink(src_raw), dst_raw)
+            os.unlink(src_raw)
+        elif os.path.isdir(src_raw):
+            shutil.copytree(src_raw, dst_raw, symlinks=True)
+            shutil.rmtree(src_raw)
+        else:
+            shutil.copy2(src_raw, dst_raw)
+            os.unlink(src_raw)
+
+
+def trash_entry_path(name):
+    trash_dir = os.path.join(ROOT, TRASH_REL)
+    os.makedirs(trash_dir, exist_ok=True)
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    base = f"{stamp}-{name}"
+    cand = os.path.join(trash_dir, base)
+    if not os.path.lexists(cand):
+        return cand, base
+    stem, ext = os.path.splitext(name)
+    for n in range(1, 10000):
+        cand_name = f"{stamp}-{stem} ({n}){ext}"
+        cand = os.path.join(trash_dir, cand_name)
+        if not os.path.lexists(cand):
+            return cand, cand_name
+    return None, None
+
+
+def list_all_dirs():
+    """Return sorted relative directory paths inside ROOT (for the Move picker)."""
+    dirs_out = [""]
+    for d, dirs, _ in os.walk(ROOT):
+        kept = []
+        for name in dirs:
+            if name.startswith("."):
+                continue
+            cand = os.path.join(d, name)
+            if os.path.islink(cand):
+                continue
+            real = os.path.realpath(cand)
+            if not inside_root(real):
+                continue
+            kept.append(name)
+            rel = os.path.relpath(cand, ROOT).replace(os.sep, "/")
+            dirs_out.append(rel)
+        kept.sort(key=_nat_key)
+        dirs[:] = kept
+    dirs_out.sort(key=lambda p: (0 if p == "" else 1, _nat_key(p)))
+    return dirs_out
 
 
 def make_password():
@@ -3926,8 +4522,8 @@ def get_disk_info():
         return None
 
 
-def make_entry(full_path, name, is_dir, st, items_count=None):
-    rel = os.path.relpath(full_path, ROOT).replace(os.sep, "/")
+def make_entry(full_path, name, is_dir, st, items_count=None, rel_override=None):
+    rel = rel_override if rel_override is not None else os.path.relpath(full_path, ROOT).replace(os.sep, "/")
     if is_dir:
         return {
             "name": name,
@@ -3968,7 +4564,8 @@ def browse_dir(full_dir):
     for e in entries:
         if e.name.startswith("."):
             continue
-        full = os.path.realpath(e.path)
+        entry_raw = os.path.join(full_dir, e.name)
+        full = os.path.realpath(entry_raw)
         if not inside_root(full):
             continue
         try:
@@ -3982,7 +4579,8 @@ def browse_dir(full_dir):
                 cnt = sum(1 for c in os.scandir(full) if not c.name.startswith("."))
             except OSError:
                 cnt = 0
-        out.append(make_entry(full, e.name, is_dir, st, items_count=cnt))
+        rel_own = os.path.relpath(entry_raw, ROOT).replace(os.sep, "/")
+        out.append(make_entry(full, e.name, is_dir, st, items_count=cnt, rel_override=rel_own))
     return out
 
 
@@ -4237,6 +4835,28 @@ class Handler(BaseHTTPRequestHandler):
     def send_uploads_disabled(self):
         self.send_json({"error": "Uploads are disabled on this server."}, status=403)
 
+    def send_readonly(self):
+        self.send_json({"error": "File management is disabled. Start with --rw --password to enable."}, status=403)
+
+    def read_json_body(self, max_bytes=262144):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self.send_json({"error": "Invalid Content-Length"}, status=400)
+            return None
+        if length <= 0 or length > max_bytes:
+            self.send_json({"error": "Invalid request body size"}, status=400)
+            return None
+        try:
+            data = json.loads(self.rfile.read(length).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            self.send_json({"error": "Invalid JSON"}, status=400)
+            return None
+        if not isinstance(data, dict):
+            self.send_json({"error": "Expected JSON object"}, status=400)
+            return None
+        return data
+
     def request_base_url(self):
         raw_host = (self.headers.get("Host") or "").strip()
         if raw_host and not any(c in raw_host for c in (" ", "\t", "\r", "\n", "/", "@")):
@@ -4268,10 +4888,11 @@ class Handler(BaseHTTPRequestHandler):
                 if path == "/":
                     return self.send_redirect("/login", status=302)
                 if path.startswith("/f/") or path.startswith("/v/"):
-                    ok_t, full_t = resolve_safe(path[3:])
+                    raw_rel_t = path[3:].replace("\\", "/").strip("/")
+                    ok_t, full_t = resolve_safe(raw_rel_t)
                     if ok_t and full_t:
                         rel_norm_t = os.path.relpath(full_t, ROOT).replace(os.sep, "/")
-                        if verify_file_token(rel_norm_t, token):
+                        if verify_file_token(rel_norm_t, token) or verify_file_token(raw_rel_t, token):
                             authed = True
                 elif path == "/api/sub":
                     ok_t, full_t = resolve_safe((qs.get("path") or [""])[0])
@@ -4315,7 +4936,11 @@ class Handler(BaseHTTPRequestHandler):
                     "counts": compute_counts(force_refresh=force_refresh),
                     "disk": get_disk_info(),
                     "upload": UPLOAD_ENABLED,
+                    "read_write": READ_WRITE,
                 })
+
+            if path == "/api/dirs":
+                return self.send_json({"dirs": list_all_dirs()})
 
             if path == "/api/browse":
                 rel = (qs.get("path") or [""])[0]
@@ -4786,6 +5411,174 @@ class Handler(BaseHTTPRequestHandler):
                 rel_out = os.path.relpath(dst, ROOT).replace(os.sep, "/")
                 return self.send_json({"ok": True, "done": True, "path": rel_out, "name": final_name, "size": length}, status=201)
 
+            if path == "/api/mkdir":
+                if not READ_WRITE:
+                    return self.send_readonly()
+                data = self.read_json_body(65536)
+                if data is None:
+                    return
+                rel_dir = data.get("dir", "")
+                if not isinstance(rel_dir, str):
+                    return self.send_json({"error": "Invalid dir"}, status=400)
+                ok, target_dir = resolve_safe(rel_dir)
+                if not ok:
+                    return self.send_forbidden()
+                if not os.path.isdir(target_dir):
+                    return self.send_json({"error": "Target folder not found"}, status=404)
+                name = validate_entry_name(data.get("name"))
+                if not name:
+                    return self.send_json({"error": "Invalid folder name"}, status=400)
+                dst = os.path.join(target_dir, name)
+                if os.path.lexists(dst):
+                    return self.send_json({"error": "An item with that name already exists"}, status=409)
+                try:
+                    os.mkdir(dst)
+                except OSError as exc:
+                    return self.send_json({"error": f"Could not create folder: {exc.strerror or exc}"}, status=500)
+                invalidate_scan_cache()
+                rel_out = os.path.relpath(dst, ROOT).replace(os.sep, "/")
+                return self.send_json({"ok": True, "path": rel_out, "name": name}, status=201)
+
+            if path == "/api/rename":
+                if not READ_WRITE:
+                    return self.send_readonly()
+                data = self.read_json_body(65536)
+                if data is None:
+                    return
+                ok, raw_path, parent_real, rel_norm = resolve_safe_entry(data.get("path"))
+                if not ok:
+                    return self.send_forbidden()
+                if not os.path.lexists(raw_path):
+                    return self.send_json({"error": "Not found"}, status=404)
+                new_name = validate_entry_name(data.get("new_name"))
+                if not new_name:
+                    return self.send_json({"error": "Invalid name"}, status=400)
+                if new_name == os.path.basename(raw_path):
+                    return self.send_json({"ok": True, "path": rel_norm, "name": new_name})
+                dst = os.path.join(parent_real, new_name)
+                if os.path.lexists(dst):
+                    return self.send_json({"error": "An item with that name already exists"}, status=409)
+                try:
+                    os.rename(raw_path, dst)
+                except OSError as exc:
+                    return self.send_json({"error": f"Rename failed: {exc.strerror or exc}"}, status=500)
+                new_rel = os.path.relpath(dst, ROOT).replace(os.sep, "/")
+                remap_progress_paths(rel_norm, new_rel)
+                invalidate_scan_cache()
+                return self.send_json({"ok": True, "path": new_rel, "name": new_name})
+
+            if path == "/api/delete":
+                if not READ_WRITE:
+                    return self.send_readonly()
+                data = self.read_json_body()
+                if data is None:
+                    return
+                paths = data.get("paths")
+                if not isinstance(paths, list) or not paths:
+                    return self.send_json({"error": "No paths provided"}, status=400)
+                if len(paths) > 500:
+                    return self.send_json({"error": "Too many items (max 500)"}, status=400)
+
+                resolved_entries = []
+                for p in paths:
+                    ok, raw_path, _, rel_norm = resolve_safe_entry(p)
+                    if not ok:
+                        return self.send_forbidden()
+                    resolved_entries.append((raw_path, rel_norm))
+
+                trashed = []
+                unlinked = []
+                errors = []
+                for raw_path, rel_norm in resolved_entries:
+                    if not os.path.lexists(raw_path):
+                        continue
+                    try:
+                        if os.path.islink(raw_path):
+                            os.unlink(raw_path)
+                            unlinked.append(rel_norm)
+                            remap_progress_paths(rel_norm, None)
+                        else:
+                            trash_dst, trash_name = trash_entry_path(os.path.basename(raw_path))
+                            if not trash_dst:
+                                errors.append({"path": rel_norm, "error": "Could not allocate trash name"})
+                                continue
+                            move_entry_safe(raw_path, trash_dst)
+                            trashed.append({"path": rel_norm, "trash_name": trash_name})
+                            remap_progress_paths(rel_norm, None)
+                    except OSError as exc:
+                        errors.append({"path": rel_norm, "error": exc.strerror or str(exc)})
+
+                invalidate_scan_cache()
+                if errors and not trashed and not unlinked:
+                    return self.send_json({"ok": False, "error": errors[0]["error"], "errors": errors}, status=500)
+                return self.send_json({"ok": True, "trashed": trashed, "unlinked": unlinked, "errors": errors})
+
+            if path == "/api/move":
+                if not READ_WRITE:
+                    return self.send_readonly()
+                data = self.read_json_body()
+                if data is None:
+                    return
+                paths = data.get("paths")
+                rel_target = data.get("target_dir", "")
+                if not isinstance(paths, list) or not paths or not isinstance(rel_target, str):
+                    return self.send_json({"error": "Invalid move request"}, status=400)
+                if len(paths) > 500:
+                    return self.send_json({"error": "Too many items (max 500)"}, status=400)
+                ok_dst, dst_dir_real = resolve_safe(rel_target)
+                if not ok_dst:
+                    return self.send_forbidden()
+                if not os.path.isdir(dst_dir_real):
+                    return self.send_json({"error": "Destination folder not found"}, status=404)
+
+                # Validate every item before moving anything
+                plan = []
+                seen_dst = set()
+                for p in paths:
+                    ok, raw_path, parent_real, rel_norm = resolve_safe_entry(p)
+                    if not ok:
+                        return self.send_forbidden()
+                    if not os.path.lexists(raw_path):
+                        return self.send_json({"error": f"Not found: {rel_norm}"}, status=404)
+                    if parent_real == dst_dir_real:
+                        continue
+                    is_link = os.path.islink(raw_path)
+                    if not is_link and os.path.isdir(raw_path):
+                        src_real = os.path.realpath(raw_path)
+                        try:
+                            if os.path.commonpath([src_real, dst_dir_real]) == src_real:
+                                return self.send_json({"error": "Cannot move a folder into itself or a subfolder"}, status=400)
+                        except ValueError:
+                            pass
+                    if is_link:
+                        link_val = os.readlink(raw_path)
+                        target_after = os.path.realpath(
+                            link_val if os.path.isabs(link_val) else os.path.join(dst_dir_real, link_val)
+                        )
+                        if not inside_root(target_after):
+                            return self.send_json({"error": "Cannot move symlink to point outside root"}, status=403)
+                    name = os.path.basename(raw_path)
+                    dst_raw = os.path.join(dst_dir_real, name)
+                    if os.path.lexists(dst_raw) or dst_raw in seen_dst:
+                        return self.send_json({"error": f"Already exists in destination: {name}"}, status=409)
+                    seen_dst.add(dst_raw)
+                    plan.append((raw_path, dst_raw, rel_norm))
+
+                moved = []
+                for raw_path, dst_raw, rel_norm in plan:
+                    try:
+                        move_entry_safe(raw_path, dst_raw)
+                    except OSError as exc:
+                        invalidate_scan_cache()
+                        return self.send_json({"error": f"Move failed: {exc.strerror or exc}", "moved": moved}, status=500)
+                    new_rel = os.path.relpath(dst_raw, ROOT).replace(os.sep, "/")
+                    remap_progress_paths(rel_norm, new_rel)
+                    moved.append({"from": rel_norm, "to": new_rel})
+
+                if moved:
+                    invalidate_scan_cache()
+                return self.send_json({"ok": True, "moved": moved})
+
             if path == "/api/zip":
                 try:
                     length = int(self.headers.get("Content-Length", "0"))
@@ -4941,7 +5734,7 @@ def lan_ip():
 
 
 def main():
-    global ROOT, ROOT_ID, PASSWORD, UPLOAD_ENABLED
+    global ROOT, ROOT_ID, PASSWORD, UPLOAD_ENABLED, READ_WRITE
     ap = argparse.ArgumentParser(description="Local file server & media browser for any folder")
     ap.add_argument("folder", nargs="?", default=".", help="root folder to serve (default: current)")
     ap.add_argument("-p", "--port", type=int, default=8000)
@@ -4958,6 +5751,11 @@ def main():
         "--no-upload",
         action="store_true",
         help="disable file uploads (browse, stream, and download only)",
+    )
+    ap.add_argument(
+        "--rw",
+        action="store_true",
+        help="enable file management (new folder, rename, move, delete to .trash/); requires --password",
     )
     args = ap.parse_args()
 
@@ -4979,6 +5777,13 @@ def main():
     else:
         PASSWORD = None
 
+    if args.rw and PASSWORD is None:
+        raise SystemExit(
+            "Refusing to start with --rw without a password. "
+            "Pass --password (or set GALLERY_PASSWORD)."
+        )
+
+    READ_WRITE = bool(args.rw)
     UPLOAD_ENABLED = not args.no_upload
 
     host = "0.0.0.0" if args.lan else "127.0.0.1"
@@ -5002,6 +5807,8 @@ def main():
         print(f"Password: {PASSWORD}")
     elif PASSWORD is not None:
         print("Password protection: enabled")
+    if READ_WRITE:
+        print("Mode: read-write (--rw enabled; delete moves items to .trash/)")
     if not UPLOAD_ENABLED:
         print("Uploads: disabled (--no-upload)")
     if args.lan and PASSWORD is None:
